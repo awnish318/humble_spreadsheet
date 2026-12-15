@@ -46,9 +46,9 @@ function normalizeResult(raw: unknown): {
 }
 
 export default function App() {
-  const [filePath, setFilePath] = useState<string>(
-    "/home/awnish/sheet-engine-cli/big_20m.parquet"
-  );
+ const [filePath, setFilePath] = useState<string>(
+  "/home/awnish/spreadheet/sheet-engine-cli/big_20m.parquet"
+);
   const [sql, setSql] = useState<string>("SELECT * FROM data");
   const [offset, setOffset] = useState<number>(0);
   const [limit, setLimit] = useState<number>(25);
@@ -133,29 +133,33 @@ export default function App() {
     }
   }
 
-  async function onExport() {
-    setError(null);
-    setBusy(true);
-    try {
-      const outPath = await save({
-        filters: [
-          { name: "Data Output", extensions: ["parquet", "csv", "xlsx"] },
-        ],
-      });
-      if (!outPath) {
-        setStatus("Export cancelled");
-        return;
-      }
-      setStatus(`Exporting to ${outPath}...`);
-      await invoke("export_dataset", { sql, outPath });
-      setStatus(`Exported to ${outPath}`);
-    } catch (err) {
-      setError(String(err));
-      setStatus("Export failed");
-    } finally {
-      setBusy(false);
+ async function onExport() {
+  setError(null);
+  setBusy(true);
+  try {
+    const picked = await save({
+      filters: [
+        { name: "Data Output", extensions: ["parquet", "csv", "xlsx"] },
+      ],
+    });
+    if (!picked) {
+      setStatus("Export cancelled");
+      return;
     }
+
+    const hasSupportedExt = /\.(parquet|csv|xlsx)$/i.test(picked);
+    const outPath = hasSupportedExt ? picked : `${picked}.parquet`;
+
+    setStatus(`Exporting to ${outPath}...`);
+    await invoke("export_dataset", { sql, outPath });
+    setStatus(`Exported to ${outPath}`);
+  } catch (err) {
+    setError(String(err));
+    setStatus("Export failed");
+  } finally {
+    setBusy(false);
   }
+}
 
   const { columns, rows, totalRows, elapsedMs } = normalizeResult(rawResult);
 
