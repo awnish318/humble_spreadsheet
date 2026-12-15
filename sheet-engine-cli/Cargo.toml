@@ -1,0 +1,12 @@
+[package]
+name = "sheet-engine-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arrow = { version = "60.2.0", features = ["prettyprint"] }
+calamine = "0.40.0" #
+datafusion = "56.0.0"
+rust_xlsxwriter = "0.102.0" #
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
