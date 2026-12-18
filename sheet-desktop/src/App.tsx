@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
@@ -13,6 +13,29 @@ type QueryPageResult = {
   total_rows?: number;
   elapsed_ms?: number;
 };
+
+type SqlPreset = {
+  label: string;
+  sql: string;
+};
+
+const DEFAULT_DATASET_PATH =
+  "/home/awnish/spreadheet/sheet-engine-cli/big_20m.parquet";
+
+const SQL_PRESETS: SqlPreset[] = [
+  {
+    label: "All Rows",
+    sql: "SELECT * FROM data",
+  },
+  {
+    label: "Category Summary",
+    sql: "SELECT category, COUNT(*) AS rows, AVG(price) AS avg_price FROM data GROUP BY category ORDER BY category",
+  },
+  {
+    label: "Filtered Slice",
+    sql: "SELECT * FROM data WHERE price > 400 AND id > 5000000",
+  },
+];
 
 function normalizeResult(raw: unknown): {
   columns: ColumnMeta[];
@@ -46,10 +69,8 @@ function normalizeResult(raw: unknown): {
 }
 
 export default function App() {
- const [filePath, setFilePath] = useState<string>(
-  "/home/awnish/spreadheet/sheet-engine-cli/big_20m.parquet"
-);
-  const [sql, setSql] = useState<string>("SELECT * FROM data");
+  const [filePath, setFilePath] = useState<string>(DEFAULT_DATASET_PATH);
+  const [sql, setSql] = useState<string>(SQL_PRESETS[0].sql);
   const [offset, setOffset] = useState<number>(0);
   const [limit, setLimit] = useState<number>(25);
   const [rawResult, setRawResult] = useState<unknown>(null);
@@ -110,13 +131,13 @@ export default function App() {
     }
   }
 
-  async function runPage(nextOffset = offset, nextLimit = limit) {
+  async function runPage(nextOffset = offset, nextLimit = limit, sqlOverride = sql) {
     setError(null);
     setBusy(true);
     try {
       setStatus(`Querying offset=${nextOffset}, limit=${nextLimit}...`);
       const res = await invoke("run_query_page", {
-        sql,
+        sql: sqlOverride,
         offset: nextOffset,
         limit: nextLimit,
       });
@@ -133,33 +154,47 @@ export default function App() {
     }
   }
 
- async function onExport() {
-  setError(null);
-  setBusy(true);
-  try {
-    const picked = await save({
-      filters: [
-        { name: "Data Output", extensions: ["parquet", "csv", "xlsx"] },
-      ],
-    });
-    if (!picked) {
-      setStatus("Export cancelled");
-      return;
-    }
-
-    const hasSupportedExt = /\.(parquet|csv|xlsx)$/i.test(picked);
-    const outPath = hasSupportedExt ? picked : `${picked}.parquet`;
-
-    setStatus(`Exporting to ${outPath}...`);
-    await invoke("export_dataset", { sql, outPath });
-    setStatus(`Exported to ${outPath}`);
-  } catch (err) {
-    setError(String(err));
-    setStatus("Export failed");
-  } finally {
-    setBusy(false);
+  function handleApplyPreset(presetSql: string) {
+    setSql(presetSql);
+    setOffset(0);
   }
-}
+
+  function handleSqlKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (!busy) {
+        void runPage(0, limit, sql);
+      }
+    }
+  }
+
+  async function onExport() {
+    setError(null);
+    setBusy(true);
+    try {
+      const picked = await save({
+        filters: [
+          { name: "Data Output", extensions: ["parquet", "csv", "xlsx"] },
+        ],
+      });
+      if (!picked) {
+        setStatus("Export cancelled");
+        return;
+      }
+
+      const hasSupportedExt = /\.(parquet|csv|xlsx)$/i.test(picked);
+      const outPath = hasSupportedExt ? picked : `${picked}.parquet`;
+
+      setStatus(`Exporting to ${outPath}...`);
+      await invoke("export_dataset", { sql, outPath });
+      setStatus(`Exported to ${outPath}`);
+    } catch (err) {
+      setError(String(err));
+      setStatus("Export failed");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const { columns, rows, totalRows, elapsedMs } = normalizeResult(rawResult);
 
@@ -183,11 +218,37 @@ export default function App() {
         </button>
       </div>
 
+      <div
+        style={{
+          display: "flex",
+          gap: 8,
+          alignItems: "center",
+          flexWrap: "wrap",
+          marginBottom: 8,
+        }}
+      >
+        <span style={{ fontSize: 13, color: "#444" }}>Presets:</span>
+        {SQL_PRESETS.map((preset) => (
+          <button
+            key={preset.label}
+            type="button"
+            onClick={() => handleApplyPreset(preset.sql)}
+            disabled={busy}
+          >
+            {preset.label}
+          </button>
+        ))}
+        <span style={{ fontSize: 12, color: "#666", marginLeft: "auto" }}>
+          Shortcut: Ctrl/Cmd + Enter to run
+        </span>
+      </div>
+
       <div style={{ marginBottom: 12 }}>
         <textarea
           rows={3}
           value={sql}
           onChange={(e) => setSql(e.target.value)}
+          onKeyDown={handleSqlKeyDown}
           style={{ width: "100%", padding: 8, fontFamily: "monospace" }}
         />
       </div>
