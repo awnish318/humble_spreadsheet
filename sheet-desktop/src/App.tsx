@@ -19,6 +19,17 @@ type SqlPreset = {
   sql: string;
 };
 
+type SortState = {
+  column: string;
+  direction: "ASC" | "DESC";
+} | null;
+
+type DatasetSchemaInfo = {
+  columns: ColumnMeta[];
+  rowCount: number | null;
+  rawText: string | null;
+};
+
 const DEFAULT_DATASET_PATH =
   "/home/awnish/spreadheet/sheet-engine-cli/big_20m.parquet";
 
@@ -68,15 +79,111 @@ function normalizeResult(raw: unknown): {
   return { columns, rows, totalRows, elapsedMs };
 }
 
+function normalizeDatasetInfo(info: unknown): DatasetSchemaInfo {
+  if (!info) {
+    return { columns: [], rowCount: null, rawText: null };
+  }
+  if (typeof info === "string") {
+    return { columns: [], rowCount: null, rawText: info };
+  }
+  if (typeof info !== "object") {
+    return { columns: [], rowCount: null, rawText: String(info) };
+  }
+
+  const obj = info as Record<string, unknown>;
+  const rawCols = Array.isArray(obj.columns)
+    ? obj.columns
+    : Array.isArray(obj.schema)
+    ? obj.schema
+    : Array.isArray(obj.fields)
+    ? obj.fields
+    : [];
+
+  const columns: ColumnMeta[] = rawCols.map((col, idx) => {
+    if (typeof col === "string") return { name: col };
+    if (col && typeof col === "object") {
+      const c = col as Record<string, unknown>;
+      return {
+        name: String(c.name ?? c.field_name ?? `col_${idx}`),
+        data_type:
+          typeof c.data_type === "string"
+            ? c.data_type
+            : typeof c.type === "string"
+            ? c.type
+            : undefined,
+      };
+    }
+    return { name: `col_${idx}` };
+  });
+
+  const rowCount =
+    typeof obj.row_count === "number"
+      ? obj.row_count
+      : typeof obj.total_rows === "number"
+      ? obj.total_rows
+      : typeof obj.num_rows === "number"
+      ? obj.num_rows
+      : null;
+
+  const rawText =
+    columns.length === 0 && rowCount === null ? JSON.stringify(info) : null;
+
+  return { columns, rowCount, rawText };
+}
+
+function buildSortedSql(baseSql: string, sort: SortState): string {
+  const cleaned = baseSql.trim().replace(/;+\s*$/, "");
+  if (!sort) return cleaned;
+  const escapedCol = sort.column.replace(/"/g, '""');
+  return `SELECT * FROM (${cleaned}) AS _sorted ORDER BY "${escapedCol}" ${sort.direction}`;
+}
+
+function formatCell(cell: unknown): {
+  text: string;
+  isNull: boolean;
+  isNumber: boolean;
+} {
+  if (cell === null || cell === undefined) {
+    return { text: "NULL", isNull: true, isNumber: false };
+  }
+  if (typeof cell === "number") {
+    if (!Number.isFinite(cell)) {
+      return { text: String(cell), isNull: false, isNumber: false };
+    }
+    const formatted = Number.isInteger(cell)
+      ? cell.toLocaleString()
+      : cell.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    return { text: formatted, isNull: false, isNumber: true };
+  }
+  if (typeof cell === "boolean") {
+    return { text: cell ? "true" : "false", isNull: false, isNumber: false };
+  }
+  return { text: String(cell), isNull: false, isNumber: false };
+}
+
 export default function App() {
   const [filePath, setFilePath] = useState<string>(DEFAULT_DATASET_PATH);
+  const [datasetInfo, setDatasetInfo] = useState<DatasetSchemaInfo | null>(null);
   const [sql, setSql] = useState<string>(SQL_PRESETS[0].sql);
+  const [sort, setSort] = useState<SortState>(null);
   const [offset, setOffset] = useState<number>(0);
   const [limit, setLimit] = useState<number>(25);
   const [rawResult, setRawResult] = useState<unknown>(null);
   const [status, setStatus] = useState<string>("Ready — click Open Path first");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
+
+  async function applyOpenedDataset(targetPath: string) {
+    setFilePath(targetPath);
+    setRawResult(null);
+    setSort(null);
+    setOffset(0);
+    setStatus("Registering dataset...");
+    const info = await invoke("open_dataset", { path: targetPath });
+    console.log("open_dataset result:", info);
+    setDatasetInfo(normalizeDatasetInfo(info));
+    setStatus(`Loaded: ${targetPath}`);
+  }
 
   async function onPickAndOpen() {
     setError(null);
@@ -99,12 +206,7 @@ export default function App() {
         return;
       }
 
-      setFilePath(targetPath);
-      setStatus("Registering dataset...");
-      const info = await invoke("open_dataset", { path: targetPath });
-      console.log("open_dataset result:", info);
-      setStatus(`Loaded: ${targetPath}`);
-      setOffset(0);
+      await applyOpenedDataset(targetPath);
     } catch (err) {
       setError(String(err));
       setStatus("Failed to open dataset");
@@ -118,11 +220,7 @@ export default function App() {
     setError(null);
     setBusy(true);
     try {
-      setStatus("Registering dataset...");
-      const info = await invoke("open_dataset", { path: filePath.trim() });
-      console.log("open_dataset result:", info);
-      setStatus(`Loaded: ${filePath.trim()}`);
-      setOffset(0);
+      await applyOpenedDataset(filePath.trim());
     } catch (err) {
       setError(String(err));
       setStatus("Failed to open dataset");
@@ -131,13 +229,25 @@ export default function App() {
     }
   }
 
-  async function runPage(nextOffset = offset, nextLimit = limit, sqlOverride = sql) {
+  async function runPage(
+    nextOffset = offset,
+    nextLimit = limit,
+    sqlOverride = sql,
+    sortOverride: SortState = sort
+  ) {
+    if (!sqlOverride.trim()) {
+      setError("SQL query cannot be empty.");
+      setStatus("Query skipped");
+      return;
+    }
+
     setError(null);
     setBusy(true);
+    const effectiveSql = buildSortedSql(sqlOverride, sortOverride);
     try {
       setStatus(`Querying offset=${nextOffset}, limit=${nextLimit}...`);
       const res = await invoke("run_query_page", {
-        sql: sqlOverride,
+        sql: effectiveSql,
         offset: nextOffset,
         limit: nextLimit,
       });
@@ -156,6 +266,7 @@ export default function App() {
 
   function handleApplyPreset(presetSql: string) {
     setSql(presetSql);
+    setSort(null);
     setOffset(0);
   }
 
@@ -163,9 +274,23 @@ export default function App() {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       if (!busy) {
-        void runPage(0, limit, sql);
+        void runPage(0, limit, sql, sort);
       }
     }
+  }
+
+  function handleToggleSort(columnName: string) {
+    if (busy) return;
+    let nextSort: SortState;
+    if (!sort || sort.column !== columnName) {
+      nextSort = { column: columnName, direction: "ASC" };
+    } else if (sort.direction === "ASC") {
+      nextSort = { column: columnName, direction: "DESC" };
+    } else {
+      nextSort = null;
+    }
+    setSort(nextSort);
+    void runPage(0, limit, sql, nextSort);
   }
 
   async function onExport() {
@@ -184,9 +309,10 @@ export default function App() {
 
       const hasSupportedExt = /\.(parquet|csv|xlsx)$/i.test(picked);
       const outPath = hasSupportedExt ? picked : `${picked}.parquet`;
+      const effectiveSql = buildSortedSql(sql, sort);
 
       setStatus(`Exporting to ${outPath}...`);
-      await invoke("export_dataset", { sql, outPath });
+      await invoke("export_dataset", { sql: effectiveSql, outPath });
       setStatus(`Exported to ${outPath}`);
     } catch (err) {
       setError(String(err));
@@ -197,12 +323,17 @@ export default function App() {
   }
 
   const { columns, rows, totalRows, elapsedMs } = normalizeResult(rawResult);
+  const currentPage = Math.floor(offset / limit) + 1;
+  const totalPages =
+    totalRows !== null ? Math.max(1, Math.ceil(totalRows / limit)) : null;
+  const isLastPage =
+    totalRows !== null ? offset + limit >= totalRows : rows.length < limit;
 
   return (
     <div style={{ padding: 16, fontFamily: "sans-serif", maxWidth: 1200 }}>
       <h2>Sheet Desktop</h2>
 
-      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
         <input
           type="text"
           value={filePath}
@@ -217,6 +348,60 @@ export default function App() {
           Browse File
         </button>
       </div>
+
+      {datasetInfo && (
+        <div
+          style={{
+            background: "#f8f9fa",
+            border: "1px solid #e0e0e0",
+            borderRadius: 4,
+            padding: "8px 10px",
+            marginBottom: 12,
+            fontSize: 12,
+          }}
+        >
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+            <strong>Dataset Schema:</strong>
+            {datasetInfo.rowCount !== null && (
+              <span>Rows: {datasetInfo.rowCount.toLocaleString()}</span>
+            )}
+            {datasetInfo.columns.length > 0 && (
+              <span>Columns ({datasetInfo.columns.length}):</span>
+            )}
+          </div>
+          {datasetInfo.columns.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                gap: 6,
+                flexWrap: "wrap",
+                marginTop: 6,
+              }}
+            >
+              {datasetInfo.columns.map((col, idx) => (
+                <span
+                  key={`${col.name}-${idx}`}
+                  style={{
+                    background: "#fff",
+                    border: "1px solid #d5d5d5",
+                    borderRadius: 3,
+                    padding: "2px 6px",
+                    fontFamily: "monospace",
+                  }}
+                >
+                  {col.name}
+                  {col.data_type ? `: ${col.data_type}` : ""}
+                </span>
+              ))}
+            </div>
+          )}
+          {datasetInfo.rawText && (
+            <div style={{ marginTop: 4, fontFamily: "monospace" }}>
+              {datasetInfo.rawText}
+            </div>
+          )}
+        </div>
+      )}
 
       <div
         style={{
@@ -238,6 +423,18 @@ export default function App() {
             {preset.label}
           </button>
         ))}
+        {sort && (
+          <button
+            type="button"
+            onClick={() => {
+              setSort(null);
+              void runPage(0, limit, sql, null);
+            }}
+            disabled={busy}
+          >
+            Clear Sort ({sort.column} {sort.direction})
+          </button>
+        )}
         <span style={{ fontSize: 12, color: "#666", marginLeft: "auto" }}>
           Shortcut: Ctrl/Cmd + Enter to run
         </span>
@@ -258,24 +455,29 @@ export default function App() {
           display: "flex",
           gap: 8,
           alignItems: "center",
+          flexWrap: "wrap",
           marginBottom: 12,
         }}
       >
-        <button onClick={() => runPage(0, limit)} disabled={busy}>
+        <button onClick={() => runPage(0, limit, sql, sort)} disabled={busy}>
           Run Query
         </button>
         <button
-          onClick={() => runPage(Math.max(0, offset - limit), limit)}
+          onClick={() => runPage(Math.max(0, offset - limit), limit, sql, sort)}
           disabled={busy || offset === 0}
         >
           Prev Page
         </button>
         <button
-          onClick={() => runPage(offset + limit, limit)}
-          disabled={busy}
+          onClick={() => runPage(offset + limit, limit, sql, sort)}
+          disabled={busy || isLastPage}
         >
           Next Page
         </button>
+        <span style={{ fontSize: 13 }}>
+          Page {currentPage}
+          {totalPages !== null ? ` of ${totalPages}` : ""}
+        </span>
         <label>
           Limit:{" "}
           <input
@@ -288,7 +490,7 @@ export default function App() {
           />
         </label>
         <span>Offset: {offset}</span>
-        {totalRows !== null && <span>| Total: {totalRows}</span>}
+        {totalRows !== null && <span>| Total: {totalRows.toLocaleString()}</span>}
         {elapsedMs !== null && <span>| {elapsedMs.toFixed(2)} ms</span>}
         <button onClick={onExport} disabled={busy} style={{ marginLeft: "auto" }}>
           Export Query
@@ -300,55 +502,94 @@ export default function App() {
       </div>
 
       {error && (
-        <pre
+        <div
           style={{
             background: "#fee",
             color: "#900",
             padding: 10,
             borderRadius: 4,
-            whiteSpace: "pre-wrap",
+            marginBottom: 12,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "flex-start",
+            gap: 12,
           }}
         >
-          {error}
-        </pre>
+          <pre style={{ margin: 0, whiteSpace: "pre-wrap", flex: 1 }}>
+            {error}
+          </pre>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            style={{ padding: "2px 8px", cursor: "pointer" }}
+          >
+            Dismiss
+          </button>
+        </div>
       )}
 
       <div style={{ overflowX: "auto", border: "1px solid #ddd" }}>
         <table style={{ borderCollapse: "collapse", width: "100%" }}>
           <thead>
             <tr>
-              {columns.map((col, idx) => (
-                <th
-                  key={`${col.name}-${idx}`}
-                  style={{
-                    border: "1px solid #ccc",
-                    padding: 6,
-                    textAlign: "left",
-                    background: "#f4f4f4",
-                  }}
-                >
-                  <div>{col.name}</div>
-                  {col.data_type && (
-                    <div style={{ fontSize: 11, fontWeight: 400, color: "#666" }}>
-                      {col.data_type}
+              {columns.map((col, idx) => {
+                const isSorted = sort?.column === col.name;
+                const arrow = isSorted
+                  ? sort.direction === "ASC"
+                    ? " ▲"
+                    : " ▼"
+                  : "";
+                return (
+                  <th
+                    key={`${col.name}-${idx}`}
+                    onClick={() => handleToggleSort(col.name)}
+                    title="Click to sort ASC / DESC"
+                    style={{
+                      border: "1px solid #ccc",
+                      padding: 6,
+                      textAlign: "left",
+                      background: isSorted ? "#e8f0fe" : "#f4f4f4",
+                      cursor: busy ? "default" : "pointer",
+                      userSelect: "none",
+                    }}
+                  >
+                    <div>
+                      {col.name}
+                      {arrow}
                     </div>
-                  )}
-                </th>
-              ))}
+                    {col.data_type && (
+                      <div
+                        style={{ fontSize: 11, fontWeight: 400, color: "#666" }}
+                      >
+                        {col.data_type}
+                      </div>
+                    )}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>
             {rows.map((row, rIdx) => (
               <tr key={rIdx}>
                 {Array.isArray(row) ? (
-                  row.map((cell, cIdx) => (
-                    <td
-                      key={cIdx}
-                      style={{ border: "1px solid #eee", padding: 6 }}
-                    >
-                      {cell === null || cell === undefined ? "" : String(cell)}
-                    </td>
-                  ))
+                  row.map((cell, cIdx) => {
+                    const formatted = formatCell(cell);
+                    return (
+                      <td
+                        key={cIdx}
+                        style={{
+                          border: "1px solid #eee",
+                          padding: 6,
+                          textAlign: formatted.isNumber ? "right" : "left",
+                          color: formatted.isNull ? "#999" : "inherit",
+                          fontStyle: formatted.isNull ? "italic" : "normal",
+                        }}
+                      >
+                        {formatted.text}
+                      </td>
+                    );
+                  })
                 ) : (
                   <td style={{ border: "1px solid #ddd", padding: 6 }}>
                     {JSON.stringify(row)}
