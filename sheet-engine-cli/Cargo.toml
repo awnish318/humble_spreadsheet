@@ -7,6 +7,29 @@ edition = "2021"
 arrow = { version = "60.2.0", features = ["prettyprint"] }
 calamine = "0.40.0" #
 datafusion = "56.0.0"
+quick-xml = "0.42"
 rust_xlsxwriter = "0.102.0" #
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+
+[profile.dev.package.sheet-engine-cli]
+opt-level = 2
+
+[profile.dev.package.calamine]
+opt-level = 3
+
+[profile.dev.package.quick-xml]
+opt-level = 3
+
+[profile.dev.package.rust_xlsxwriter]
+opt-level = 2
+
+[profile.dev.package.zip]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3

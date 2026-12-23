@@ -20,7 +20,28 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sheet-engine-cli = { path = "../../sheet-engine-cli" }
 datafusion = "56.0.0"
+reqwest = { version = "0.12", features = ["json"] }
 
+[profile.dev.package.sheet-engine-cli]
+opt-level = 2
+
+[profile.dev.package.calamine]
+opt-level = 3
+
+[profile.dev.package.quick-xml]
+opt-level = 3
+
+[profile.dev.package.rust_xlsxwriter]
+opt-level = 2
+
+[profile.dev.package.zip]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

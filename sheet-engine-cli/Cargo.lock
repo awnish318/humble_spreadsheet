@@ -2636,9 +2636,11 @@ dependencies = [
  "arrow",
  "calamine",
  "datafusion",
+ "quick-xml",
  "rust_xlsxwriter",
  "serde",
  "tokio",
+ "zip",
 ]
 
 [[package]]
