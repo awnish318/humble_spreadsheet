@@ -135,7 +135,25 @@ export type IconName =
   | "draw-ink-shape"
   | "draw-ink-math"
   | "draw-ink-replay"
-  | "draw-ink-help";
+  | "draw-ink-help"
+  // Additional ribbon icons
+  | "chart-column"
+  | "chart-bar"
+  | "chart-line"
+  | "chart-area"
+  | "chart-pie"
+  | "theme"
+  | "headings"
+  | "refresh"
+  | "text-columns"
+  | "word-count"
+  | "freeze"
+  | "function"
+  | "margins"
+  | "line-weight"
+  | "banded-rows"
+  | "name-tag"
+  | "name-manager";
 
 type IconProps = {
   name: IconName;
@@ -1068,102 +1086,91 @@ export function Icon({
     case "pivot-table":
       return (
         <svg {...common}>
-          <rect x="3" y="4" width="18" height="16" rx="1.5" />
-          <path d="M3 9h18" />
-          <path d="M3 14h18" />
-          <path d="M9 4v16" />
-          <path d="M15 4v16" />
-          <path d="m6 8 2 2 4-4" fill="currentColor" stroke="none" />
-          <path d="m16 14-2 2-4-4" fill="currentColor" stroke="none" />
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M3 9h18M9 9v11" />
+          <path d="M12.5 13h5M12.5 16.5h5" />
+          <path d="M5.5 6.2h1.8" strokeOpacity="0.55" />
         </svg>
       );
     case "pivot-table-recommended":
       return (
         <svg {...common}>
-          <rect x="3" y="4" width="18" height="16" rx="1.5" />
-          <path d="M3 9h18" />
-          <path d="M3 14h18" />
-          <path d="M9 4v16" />
-          <path d="M15 4v16" />
-          <circle cx="7" cy="8" r="1.5" fill="currentColor" stroke="none" />
-          <circle cx="13" cy="13" r="1.5" fill="currentColor" stroke="none" />
-          <path d="m6 12 2 2 3-3" fill="currentColor" stroke="none" />
+          <rect x="3" y="6" width="15" height="14" rx="2" />
+          <path d="M3 10.5h15M8 10.5V20" />
+          <path d="M18.5 3l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8z" fill="currentColor" fillOpacity="0.16" />
         </svg>
       );
     case "pivot-chart":
       return (
         <svg {...common}>
-          <rect x="3" y="5" width="6" height="14" rx="1" />
-          <rect x="9" y="3" width="6" height="16" rx="1" />
-          <rect x="15" y="7" width="6" height="12" rx="1" />
-          <path d="m6 8 2 2 4-4" fill="currentColor" stroke="none" />
+          <path d="M3 20h18" />
+          <rect x="5" y="11" width="4" height="9" rx="1" />
+          <rect x="11" y="6.5" width="4" height="13.5" rx="1" />
+          <rect x="17" y="13" width="3" height="7" rx="1" />
+          <path d="M4.5 6.5h5M7 4v5" strokeOpacity="0.65" />
         </svg>
       );
     case "forms":
       return (
         <svg {...common}>
-          <rect x="4" y="4" width="16" height="16" rx="2" />
-          <rect x="7" y="8" width="3" height="3" rx="0.5" />
-          <rect x="14" y="8" width="3" height="3" rx="0.5" />
-          <rect x="10" y="13" width="4" height="3" rx="0.5" />
+          <rect x="5" y="3" width="14" height="18" rx="2" />
+          <rect x="8" y="7" width="3" height="3" rx="0.6" />
+          <path d="m8.7 8.5.9.9 1.6-1.7" />
+          <path d="M13 8.5h3M13 14.5h3M13 19h3" />
+          <rect x="8" y="14" width="3" height="3" rx="0.6" />
         </svg>
       );
     case "illustrations":
       return (
         <svg {...common}>
-          <rect x="4" y="4" width="16" height="16" rx="2" />
-          <circle cx="8" cy="9" r="2" />
-          <path d="m13 8-2 2-3-3" />
-          <circle cx="17" cy="14" r="2" />
+          <rect x="3" y="4" width="12" height="12" rx="2" />
+          <circle cx="16.5" cy="16.5" r="4.5" />
+          <path d="m5 13 3-3 2.5 2.5" />
         </svg>
       );
     case "picture":
       return (
         <svg {...common}>
           <rect x="3" y="4" width="18" height="16" rx="2" />
-          <circle cx="8.5" cy="9.5" r="1.5" />
+          <circle cx="8.5" cy="9.5" r="1.6" />
           <path d="m4 17 5-4 4 3 3-2 4 4" />
         </svg>
       );
     case "shape":
       return (
         <svg {...common}>
-          <circle cx="12" cy="11" r="4" />
-          <path d="M8 16h8" />
-          <path d="M12 7v3" />
+          <rect x="3.5" y="4" width="11" height="11" rx="1.5" />
+          <circle cx="15.5" cy="15.5" r="4.5" />
         </svg>
       );
     case "checkbox":
       return (
         <svg {...common}>
-          <rect x="6" y="6" width="5" height="5" rx="1" />
-          <path d="m8 10 1.5 1.5 3-3" />
-          <path d="M13 6v12" />
+          <rect x="4" y="4" width="16" height="16" rx="3" />
+          <path d="m7.5 12 3 3 6-6.5" />
         </svg>
       );
     case "chart-types":
       return (
         <svg {...common}>
-          <rect x="4" y="5" width="4" height="9" rx="0.5" />
-          <rect x="8" y="3" width="4" height="11" rx="0.5" />
-          <rect x="12" y="7" width="4" height="7" rx="0.5" />
-          <rect x="16" y="9" width="4" height="5" rx="0.5" />
+          <path d="M4 20h16" />
+          <rect x="6" y="11" width="3.5" height="9" rx="0.6" />
+          <rect x="11" y="7" width="3.5" height="13" rx="0.6" />
+          <rect x="16" y="13" width="3.5" height="7" rx="0.6" />
         </svg>
       );
     case "chart-map":
       return (
         <svg {...common}>
-          <rect x="4" y="4" width="16" height="16" rx="1" />
-          <path d="M8 8h8v8H8z" />
-          <circle cx="10" cy="10" r="1" fill="currentColor" stroke="none" />
-          <circle cx="14" cy="13" r="1" fill="currentColor" stroke="none" />
+          <path d="M3 6.5 9 4l6 2 6-2v13.5L15 20l-6-2-6 2z" />
+          <path d="M9 4v14M15 6v14" />
         </svg>
       );
     case "sparklines":
       return (
         <svg {...common}>
-          <path d="M4 12Q8 4 12 12T20 12" fill="none" stroke="currentColor" strokeWidth={1.8} />
-          <rect x="4" y="17" width="16" height="3" rx="1" />
+          <path d="M4 12l4-5 3 4 4-6 5 7" />
+          <rect x="4" y="18" width="16" height="2.5" rx="1" />
         </svg>
       );
     case "sparkline-line":
@@ -1184,126 +1191,250 @@ export function Icon({
     case "sparkline-winloss":
       return (
         <svg {...common}>
-          <rect x="5" y="6" width="3" height="12" />
-          <rect x="9" y="18" width="3" height="6" />
-          <rect x="13" y="6" width="3" height="12" />
-          <rect x="17" y="18" width="3" height="6" />
+          <path d="M4 12h16" />
+          <rect x="5.5" y="6" width="2.5" height="6" rx="0.5" fill="currentColor" stroke="none" />
+          <rect x="9.5" y="12" width="2.5" height="6" rx="0.5" />
+          <rect x="13.5" y="7" width="2.5" height="5" rx="0.5" fill="currentColor" stroke="none" />
+          <rect x="17.5" y="12" width="2.5" height="6" rx="0.5" />
         </svg>
       );
     case "slicer":
       return (
         <svg {...common}>
-          <rect x="4" y="4" width="16" height="16" rx="2" />
-          <rect x="7" y="7" width="3" height="2" rx="0.5" />
-          <rect x="11" y="7" width="3" height="2" rx="0.5" />
-          <rect x="15" y="7" width="3" height="2" rx="0.5" />
-          <rect x="7" y="11" width="3" height="2" rx="0.5" />
-          <rect x="11" y="11" width="3" height="2" rx="0.5" />
-          <rect x="15" y="11" width="3" height="2" rx="0.5" />
+          <rect x="4" y="3.5" width="16" height="17" rx="2" />
+          <path d="M4 8.5h16" />
+          <rect x="7" y="11" width="4" height="2.2" rx="1.1" fill="currentColor" stroke="none" />
+          <rect x="13" y="11" width="4" height="2.2" rx="1.1" />
+          <rect x="7" y="15" width="4" height="2.2" rx="1.1" />
+          <rect x="13" y="15" width="4" height="2.2" rx="1.1" fill="currentColor" stroke="none" />
         </svg>
       );
     case "timeline":
       return (
         <svg {...common}>
-          <path d="M4 12h16" stroke="currentColor" strokeWidth={1.6} />
-          <path d="M12 4v16" stroke="currentColor" strokeWidth={1.6} />
-          <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
-          <circle cx="12" cy="4" r="1" fill="currentColor" stroke="none" />
-          <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
-          <circle cx="12" cy="20" r="1" fill="currentColor" stroke="none" />
-          <circle cx="20" cy="12" r="1" fill="currentColor" stroke="none" />
+          <path d="M3 12h18" />
+          <path d="M7 12V7h4" />
+          <circle cx="7" cy="12" r="2" fill="currentColor" stroke="none" />
+          <circle cx="13" cy="12" r="1.7" />
+          <path d="M17 12v5h4" />
+          <circle cx="17" cy="12" r="1.7" />
         </svg>
       );
     case "symbols":
       return (
         <svg {...common}>
-          <path d="M4 7h2v10H4z" />
-          <path d="M8 7h2v10H8z" />
-          <path d="M12 7h2v10h-2z" />
-          <path d="M16 7h2v10h-2z" />
-          <circle cx="6" cy="11" r="1" fill="currentColor" stroke="none" />
-          <circle cx="14" cy="11" r="1" fill="currentColor" stroke="none" />
+          <rect x="3.5" y="3.5" width="17" height="17" rx="2.5" />
+          <path d="M8 6.7v4.6M5.7 9h4.6" />
+          <path d="M13.5 9h4" />
+          <path d="M13.5 14.5h4M13.5 17h4" />
+          <path d="m6.3 14.5 3.4 3.4M9.7 14.5l-3.4 3.4" />
         </svg>
       );
-    // ---- Draw ----
     case "draw-pen":
       return (
         <svg {...common}>
-          <path d="m4 20 4-1 11-11-3-3L5 16z" />
-          <path d="m13 8 3 3" />
-          <circle cx="16" cy="16" r="1" fill="currentColor" stroke="none" />
+          <path d="M4 20l1.3-4 10.9-10.9a2.1 2.1 0 0 1 3 3L8.3 19z" />
+          <path d="m14.8 6.6 2.9 2.9" />
+          <path d="M4 20h4" />
         </svg>
       );
     case "draw-eraser":
       return (
         <svg {...common}>
-          <path d="M4 20 14 10l2-2L6 6z" />
-          <path d="M14 10l2 2 4-4-2-2z" fill="currentColor" stroke="none" />
-          <path d="M6 6l2 2 4-4-2-2z" />
+          <path d="M14.5 4.5 19.5 9.5 11 18H7.5L4 14.5z" />
+          <path d="m9.5 9.5 5 5" />
+          <path d="M11 18h9" />
         </svg>
       );
     case "draw-highlighter":
       return (
         <svg {...common}>
-          <path d="M4 12h14" stroke="currentColor" strokeWidth={3} strokeLinecap="butt" />
-          <path d="m4 13 5-1 5 1" stroke="currentColor" strokeWidth={2} strokeOpacity={0.5} />
+          <path d="M8.5 14.5 15 8l4 4-6.5 6.5H10L8.5 17z" />
+          <path d="M8.5 14.5 6 17v3h4l1.5-1.5" />
+          <path d="M4 20h11" strokeWidth="2.6" />
         </svg>
       );
     case "draw-colors":
       return (
         <svg {...common}>
-          <rect x="5" y="5" width="3" height="3" rx="0.5" fill="currentColor" stroke="none" />
-          <rect x="9" y="5" width="3" height="3" rx="0.5" />
-          <rect x="13" y="5" width="3" height="3" rx="0.5" />
-          <rect x="5" y="10" width="3" height="3" rx="0.5" />
-          <rect x="9" y="10" width="3" height="3" rx="0.5" />
-          <rect x="13" y="10" width="3" height="3" rx="0.5" />
+          <path d="M12 3a9 9 0 1 0 0 18c1.4 0 2.1-.9 1.7-2-.4-1 .2-2 1.4-2H17a4 4 0 0 0 4-4c0-5.2-4-10-9-10z" />
+          <circle cx="7.5" cy="10" r="1.1" fill="currentColor" stroke="none" />
+          <circle cx="10.5" cy="7.2" r="1.1" fill="currentColor" stroke="none" />
+          <circle cx="14.5" cy="7.8" r="1.1" fill="currentColor" stroke="none" />
+          <circle cx="7.8" cy="14.2" r="1.1" fill="currentColor" stroke="none" />
         </svg>
       );
     case "draw-add-pen":
       return (
         <svg {...common}>
-          <path d="m4 20 4-1 11-11-3-3L5 16z" />
-          <path d="m13 8 3 3" />
-          <path d="M12 6v12" />
-          <path d="M6 12h12" />
+          <path d="M4 20l1.3-4 9.2-9.2 2.7 2.7L8 18.7z" />
+          <path d="m13.4 7.6 2.7 2.7" />
+          <path d="M18 13.5v6M15 16.5h6" />
         </svg>
       );
     case "draw-ink-shape":
       return (
         <svg {...common}>
-          <path d="M7 7h10v10H7z" />
-          <path d="m7 7 10 10" />
-          <path d="m17 7-10 10" />
+          <rect x="3.5" y="4.5" width="9.5" height="9.5" rx="1.5" />
+          <circle cx="16" cy="15.5" r="4.5" />
+          <path d="m15 4 3.5 3.5M18.5 4 15 7.5" />
         </svg>
       );
     case "draw-ink-math":
       return (
         <svg {...common}>
-          <path d="M6 8h12" />
-          <path d="M6 12h8" />
-          <path d="M6 16h12" />
-          <path d="M14 8v16" />
-          <path d="m6 10 2 2" />
-          <path d="m18 10-2 2" />
+          <path d="M3.5 13.5 6 18l3-10h11" />
+          <path d="m13.5 12 4 6M17.5 12l-4 6" />
         </svg>
       );
     case "draw-ink-replay":
       return (
         <svg {...common}>
-          <path d="M8 6v12l6-6z" />
-          <circle cx="16" cy="12" r="2" />
-          <path d="M16 10h.01" />
-          <path d="M16 14h.01" />
+          <path d="M4 12a8 8 0 1 0 2.4-5.7" />
+          <path d="M4 4.5V8h3.5" />
+          <path d="M10.5 9 15 12l-4.5 3z" fill="currentColor" stroke="none" />
         </svg>
       );
     case "draw-ink-help":
       return (
         <svg {...common}>
           <circle cx="12" cy="12" r="9" />
-          <path d="M9.5 9a2.6 2.6 0 1 1 4 2.2c-.8.5-1.5 1-1.5 2.3" />
-          <path d="M12 17h.01" />
-          <path d="m14 16-2 2-2-2" fill="currentColor" stroke="none" />
+          <path d="M9.5 9.2a2.6 2.6 0 1 1 3.8 2.3c-.9.5-1.3 1-1.3 2" />
+          <circle cx="12" cy="17" r="1" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "chart-column":
+      return (
+        <svg {...common}>
+          <path d="M4 20h16" />
+          <rect x="6" y="11" width="3.5" height="9" rx="0.6" />
+          <rect x="11" y="7" width="3.5" height="13" rx="0.6" />
+          <rect x="16" y="13" width="3.5" height="7" rx="0.6" />
+        </svg>
+      );
+    case "chart-bar":
+      return (
+        <svg {...common}>
+          <path d="M4 4v16" />
+          <rect x="7" y="6" width="12" height="3.4" rx="0.6" />
+          <rect x="7" y="11" width="9" height="3.4" rx="0.6" />
+          <rect x="7" y="16" width="6" height="3.4" rx="0.6" />
+        </svg>
+      );
+    case "chart-line":
+      return (
+        <svg {...common}>
+          <path d="M4 4v16h16" />
+          <path d="m7 15 3.5-5 3 3 4-6.5" />
+        </svg>
+      );
+    case "chart-area":
+      return (
+        <svg {...common}>
+          <path d="M4 4v16h16" />
+          <path d="M7 17v-6l4-3 4 4 3-4v9z" fill="currentColor" fillOpacity="0.2" />
+        </svg>
+      );
+    case "chart-pie":
+      return (
+        <svg {...common}>
+          <path d="M11 4a8 8 0 1 0 9 9h-9z" />
+          <path d="M13.5 3.2A8 8 0 0 1 20.8 10.5h-7.3z" />
+        </svg>
+      );
+    case "theme":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" fillOpacity="0.26" stroke="none" />
+          <path d="M12 3.5v17" />
+        </svg>
+      );
+    case "headings":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <rect x="4" y="5" width="16" height="3.5" fill="currentColor" fillOpacity="0.17" stroke="none" />
+          <path d="M3 9h18M3 14h18M9 9v11" />
+        </svg>
+      );
+    case "refresh":
+      return (
+        <svg {...common}>
+          <path d="M20 11a8 8 0 0 0-14.9-3" />
+          <path d="M4 5v4h4" />
+          <path d="M4 13a8 8 0 0 0 14.9 3" />
+          <path d="M20 19v-4h-4" />
+        </svg>
+      );
+    case "text-columns":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M12 4v16" />
+          <path d="M6 8h3M6 12h3M6 16h3M15 8h3M15 12h3M15 16h3" />
+        </svg>
+      );
+    case "word-count":
+      return (
+        <svg {...common}>
+          <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+          <path d="M14 3v6h6" />
+          <path d="M8 13h8M8 16.5h6" />
+        </svg>
+      );
+    case "freeze":
+      return (
+        <svg {...common}>
+          <path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9" />
+          <path d="M9.4 4.2 12 6l2.6-1.8M9.4 19.8 12 18l2.6 1.8" />
+          <path d="m5.8 10.8-1.6 1.2 1.6 1.2M18.2 10.8l1.6 1.2-1.6 1.2" />
+        </svg>
+      );
+    case "function":
+      return (
+        <svg {...common}>
+          <path d="M14.5 4.5c-2.2 0-3.4 1.4-3.8 3.6L9.3 15c-.3 1.8-1.2 3-2.8 3.5" />
+          <path d="M7 10h7" />
+          <path d="M14.5 13.5 19 19M19 13.5 14.5 19" />
+        </svg>
+      );
+    case "margins":
+      return (
+        <svg {...common}>
+          <rect x="5" y="3" width="14" height="18" rx="2" />
+          <path d="M9 8v8M15 8v8" />
+          <path d="M9 10.5 7.5 12 9 13.5M15 10.5 16.5 12 15 13.5" />
+        </svg>
+      );
+    case "line-weight":
+      return (
+        <svg {...common}>
+          <path d="M4 7h16" strokeWidth="1" />
+          <path d="M4 12h16" strokeWidth="2" />
+          <path d="M4 17h16" strokeWidth="3" />
+        </svg>
+      );
+    case "banded-rows":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <rect x="4" y="9.6" width="16" height="4.2" fill="currentColor" fillOpacity="0.16" stroke="none" />
+          <path d="M3 9.3h18M3 14.7h18M9 4v16" />
+        </svg>
+      );
+    case "name-tag":
+      return (
+        <svg {...common}>
+          <path d="M3.5 12.5V4.5h8l8.5 8.5-8 8z" />
+          <circle cx="8.5" cy="8.5" r="1.5" />
+        </svg>
+      );
+    case "name-manager":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M7 9h3M13 9h4M7 13h3M13 13h4M7 17h3M13 17h4" />
         </svg>
       );
     default:
