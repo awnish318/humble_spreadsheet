@@ -20,13 +20,15 @@ use rust_xlsxwriter::{
     DataValidationRule, Format, FormatAlign, FormatBorder, FormatPattern, FormatUnderline,
     Formula, Note, Workbook,
 };
+use calamine::{TextRotation, VerticalAlignment};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Clone)]
 pub struct ColumnMeta {
@@ -327,6 +329,8 @@ pub struct SheetCellStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub underline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
@@ -340,6 +344,22 @@ pub struct SheetCellStyle {
     pub wrap: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_top: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_right: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_bottom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_left: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valign: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrink: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,6 +429,10 @@ pub struct WorkbookSummary {
     pub sheets: Vec<String>,
     #[serde(default)]
     pub named_ranges: Vec<NamedRange>,
+    /// Things present in the source file that Sheet Desktop cannot write back
+    /// faithfully. The UI surfaces these before overwriting the original file.
+    #[serde(default)]
+    pub compatibility_warnings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -576,6 +600,176 @@ pub struct SheetData {
     pub charts: Vec<EmbeddedChart>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<EmbeddedImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<SheetTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivot_tables: Vec<SheetPivotTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparklines: Vec<SheetSparkline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slicers: Vec<SheetSlicer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<SheetTimeline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_boxes: Vec<SheetTextBox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<SheetShape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkboxes: Vec<SheetCheckbox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_controls: Vec<SheetFormControl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<SheetSymbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawings: Vec<SheetDrawing>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetTable {
+    pub id: String,
+    pub name: String,
+    pub r#ref: String,
+    pub style_id: String,
+    pub has_header: bool,
+    #[serde(default)]
+    pub columns: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetPivotTable {
+    pub id: String,
+    pub name: String,
+    pub source_ref: String,
+    pub location_ref: String,
+    #[serde(default)]
+    pub rows: Vec<String>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub filters: Vec<String>,
+    #[serde(default)]
+    pub output: Vec<Vec<String>>,
+    #[serde(default)]
+    pub output_columns: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetSparkline {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub data_ref: String,
+    pub location_ref: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetSlicer {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub field: String,
+    #[serde(default)]
+    pub items: Vec<String>,
+    pub from_col: u32,
+    pub from_row: u32,
+    pub to_col: u32,
+    pub to_row: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetTimeline {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub field: String,
+    pub from_col: u32,
+    pub from_row: u32,
+    pub to_col: u32,
+    pub to_row: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetTextBox {
+    pub id: String,
+    pub text: String,
+    pub from_col: u32,
+    pub from_row: u32,
+    pub to_col: u32,
+    pub to_row: u32,
+    #[serde(default)]
+    pub style: HashMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetShape {
+    pub id: String,
+    pub kind: String,
+    pub from_col: u32,
+    pub from_row: u32,
+    pub to_col: u32,
+    pub to_row: u32,
+    #[serde(default)]
+    pub style: HashMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetCheckbox {
+    pub id: String,
+    pub checked: bool,
+    pub row: u32,
+    pub col: u32,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetFormControl {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub from_col: u32,
+    pub from_row: u32,
+    pub to_col: u32,
+    pub to_row: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetSymbol {
+    pub id: String,
+    pub ch: String,
+    pub row: u32,
+    pub col: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetDrawing {
+    pub id: String,
+    pub tool: String,
+    pub color: String,
+    pub width: f64,
+    #[serde(default)]
+    pub points: Vec<SheetPoint>,
+    pub sheet_idx: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetPoint {
+    pub x: f64,
+    pub y: f64,
 }
 
 fn col_index_to_letter(mut idx: usize) -> String {
@@ -812,6 +1006,9 @@ fn calamine_style_to_meta(style: &Style) -> Option<SheetCellStyle> {
         if font.has_underline() {
             meta.underline = Some(true);
         }
+        if font.has_strikethrough() {
+            meta.strikethrough = Some(true);
+        }
         if let Some(name) = &font.name {
             if !name.is_empty() {
                 meta.font_family = Some(name.clone());
@@ -835,14 +1032,19 @@ fn calamine_style_to_meta(style: &Style) -> Option<SheetCellStyle> {
         }
     }
     if let Some(borders) = &style.borders {
-        if borders.left.is_visible()
-            || borders.right.is_visible()
-            || borders.top.is_visible()
-            || borders.bottom.is_visible()
-            || borders.diagonal_down.is_visible()
-            || borders.diagonal_up.is_visible()
-        {
-            meta.border = Some(true);
+        let left = borders.left.is_visible();
+        let right = borders.right.is_visible();
+        let top = borders.top.is_visible();
+        let bottom = borders.bottom.is_visible();
+        let diagonal = borders.diagonal_down.is_visible() || borders.diagonal_up.is_visible();
+        if left || right || top || bottom || diagonal {
+            meta.border_left = Some(left);
+            meta.border_right = Some(right);
+            meta.border_top = Some(top);
+            meta.border_bottom = Some(bottom);
+            if left && right && top && bottom {
+                meta.border = Some(true);
+            }
         }
     }
     if let Some(alignment) = &style.alignment {
@@ -857,6 +1059,36 @@ fn calamine_style_to_meta(style: &Style) -> Option<SheetCellStyle> {
             HorizontalAlignment::Right => meta.align = Some("right".to_string()),
             HorizontalAlignment::General => {}
             _ => {}
+        }
+        match alignment.vertical {
+            VerticalAlignment::Top => meta.valign = Some("top".to_string()),
+            VerticalAlignment::Center => meta.valign = Some("middle".to_string()),
+            VerticalAlignment::Bottom => meta.valign = Some("bottom".to_string()),
+            _ => {}
+        }
+        match alignment.text_rotation {
+            TextRotation::Degrees(degrees) => {
+                let angle = if degrees <= 90 {
+                    degrees as i16
+                } else if degrees <= 180 {
+                    -((degrees - 90) as i16)
+                } else {
+                    0
+                };
+                if angle != 0 {
+                    meta.rotation = Some(angle);
+                }
+            }
+            TextRotation::Stacked => meta.rotation = Some(270),
+            _ => {}
+        }
+        if let Some(indent) = alignment.indent {
+            if indent > 0 {
+                meta.indent = Some(indent);
+            }
+        }
+        if alignment.shrink_to_fit {
+            meta.shrink = Some(true);
         }
         if alignment.wrap_text {
             meta.wrap = Some(true);
@@ -913,6 +1145,9 @@ fn style_to_format(style: &SheetCellStyle) -> Format {
     if style.underline == Some(true) {
         format = format.set_underline(FormatUnderline::Single);
     }
+    if style.strikethrough == Some(true) {
+        format = format.set_font_strikethrough();
+    }
     if let Some(align) = style.align.as_deref() {
         match align {
             "left" => format = format.set_align(FormatAlign::Left),
@@ -934,6 +1169,40 @@ fn style_to_format(style: &SheetCellStyle) -> Format {
     }
     if style.border == Some(true) {
         format = format.set_border(FormatBorder::Thin);
+    }
+    let side_border = |on: bool| if on { FormatBorder::Thin } else { FormatBorder::None };
+    if let Some(top) = style.border_top {
+        format = format.set_border_top(side_border(top));
+    }
+    if let Some(right) = style.border_right {
+        format = format.set_border_right(side_border(right));
+    }
+    if let Some(bottom) = style.border_bottom {
+        format = format.set_border_bottom(side_border(bottom));
+    }
+    if let Some(left) = style.border_left {
+        format = format.set_border_left(side_border(left));
+    }
+    if let Some(valign) = style.valign.as_deref() {
+        match valign {
+            "top" => format = format.set_align(FormatAlign::Top),
+            "middle" | "center" => format = format.set_align(FormatAlign::VerticalCenter),
+            "bottom" => format = format.set_align(FormatAlign::Bottom),
+            _ => {}
+        }
+    }
+    if let Some(indent) = style.indent {
+        if indent > 0 {
+            format = format.set_indent(indent);
+        }
+    }
+    if let Some(rotation) = style.rotation {
+        if rotation == 270 || (-90..=90).contains(&rotation) {
+            format = format.set_rotation(rotation);
+        }
+    }
+    if style.shrink == Some(true) {
+        format = format.set_shrink();
     }
     if let Some(num_fmt) = style.num_fmt.as_deref() {
         let decimals = style.decimals.unwrap_or(2) as usize;
@@ -994,6 +1263,17 @@ struct SheetExtras {
     style_cells: Vec<(u32, u32, usize)>,
     charts: Vec<EmbeddedChart>,
     images: Vec<EmbeddedImage>,
+    tables: Vec<SheetTable>,
+    pivot_tables: Vec<SheetPivotTable>,
+    sparklines: Vec<SheetSparkline>,
+    slicers: Vec<SheetSlicer>,
+    timelines: Vec<SheetTimeline>,
+    text_boxes: Vec<SheetTextBox>,
+    shapes: Vec<SheetShape>,
+    checkboxes: Vec<SheetCheckbox>,
+    form_controls: Vec<SheetFormControl>,
+    symbols: Vec<SheetSymbol>,
+    drawings: Vec<SheetDrawing>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -3396,6 +3676,9 @@ fn strip_style_baseline(
         if meta.underline == base.underline {
             meta.underline = None;
         }
+        if meta.strikethrough == base.strikethrough {
+            meta.strikethrough = None;
+        }
         if meta.align == base.align {
             meta.align = None;
         }
@@ -3416,6 +3699,30 @@ fn strip_style_baseline(
         }
         if meta.border == base.border {
             meta.border = None;
+        }
+        if meta.border_top == base.border_top {
+            meta.border_top = None;
+        }
+        if meta.border_right == base.border_right {
+            meta.border_right = None;
+        }
+        if meta.border_bottom == base.border_bottom {
+            meta.border_bottom = None;
+        }
+        if meta.border_left == base.border_left {
+            meta.border_left = None;
+        }
+        if meta.valign == base.valign {
+            meta.valign = None;
+        }
+        if meta.indent == base.indent {
+            meta.indent = None;
+        }
+        if meta.rotation == base.rotation {
+            meta.rotation = None;
+        }
+        if meta.shrink == base.shrink {
+            meta.shrink = None;
         }
         if meta.locked == base.locked {
             meta.locked = None;
@@ -3606,6 +3913,17 @@ fn build_xlsx_sheet<R: Read + std::io::Seek>(
     sheet.page_setup = extras.page_setup;
     sheet.charts = extras.charts;
     sheet.images = extras.images;
+    sheet.tables = extras.tables;
+    sheet.pivot_tables = extras.pivot_tables;
+    sheet.sparklines = extras.sparklines;
+    sheet.slicers = extras.slicers;
+    sheet.timelines = extras.timelines;
+    sheet.text_boxes = extras.text_boxes;
+    sheet.shapes = extras.shapes;
+    sheet.checkboxes = extras.checkboxes;
+    sheet.form_controls = extras.form_controls;
+    sheet.symbols = extras.symbols;
+    sheet.drawings = extras.drawings;
     Ok(sheet)
 }
 
@@ -3630,9 +3948,83 @@ fn read_xlsx_sheets(path: &str) -> Result<Vec<SheetData>, Box<dyn Error + Send +
     Ok(out)
 }
 
+fn compatibility_warnings_for_parts(parts: &[String]) -> Vec<String> {
+    let has_prefix = |prefix: &str| parts.iter().any(|part| part.starts_with(prefix));
+    let has_name = |name: &str| parts.iter().any(|part| part == name);
+    let mut warnings = Vec::new();
+    if has_name("xl/vbaproject.bin") {
+        warnings.push("VBA macros are not preserved; saving removes the macro project.".to_string());
+    }
+    if has_prefix("xl/pivottables/") || has_prefix("xl/pivotcache/") {
+        warnings.push("PivotTables and PivotCaches are not supported and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/tables/") {
+        warnings.push("Excel Tables are not supported and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/charts/") {
+        warnings.push("Embedded charts are read-only and will be lost on save.".to_string());
+    }
+    if parts.iter().any(|part| part.starts_with("xl/drawings/") && !part.ends_with(".vml")) {
+        warnings.push("Shapes and drawing objects are not supported and may be lost on save.".to_string());
+    }
+    if has_prefix("xl/media/") {
+        warnings.push("Embedded images and media are read-only and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/threadedcomments/") || has_name("xl/persons/person.xml") {
+        warnings.push("Threaded comments and mentions are not supported and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/externallinks/") {
+        warnings.push("External workbook links are not supported and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/slicers/") || has_prefix("xl/slicercaches/") || has_prefix("xl/timelines/") {
+        warnings.push("Slicers and timelines are not supported and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/ctrlprops/") || has_prefix("xl/activex/") || has_prefix("xl/embeddings/") {
+        warnings.push("Form controls, ActiveX and embedded objects are not supported and will be lost on save.".to_string());
+    }
+    if has_prefix("xl/richdata/") {
+        warnings.push("Rich data types are not supported and will be lost on save.".to_string());
+    }
+    warnings
+}
+
+fn detect_xlsx_compatibility_warnings(zip: &mut zip::ZipArchive<File>) -> Vec<String> {
+    let mut parts = Vec::with_capacity(zip.len());
+    for index in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(index) {
+            if let Ok(name) = entry.name() {
+                parts.push(name.replace('\\', "/").to_ascii_lowercase());
+            }
+        }
+    }
+    compatibility_warnings_for_parts(&parts)
+}
+
+fn legacy_format_warnings(path: &str) -> Vec<String> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".xls") {
+        vec!["Legacy .xls files are imported; formatting, formulas and objects may be simplified and saving requires .xlsx.".to_string()]
+    } else if lower.ends_with(".ods") {
+        vec!["OpenDocument (.ods) files are imported; ODF-specific features may be simplified and saving requires .xlsx.".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 fn read_xlsx_workbook_summary(path: &str) -> Result<WorkbookSummary, Box<dyn Error + Send + Sync>> {
     let file = File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    let mut compatibility_warnings = detect_xlsx_compatibility_warnings(&mut zip);
+    if path.to_ascii_lowercase().ends_with(".xlsm")
+        && !compatibility_warnings
+            .iter()
+            .any(|warning| warning.to_ascii_lowercase().contains("macro"))
+    {
+        compatibility_warnings.push(
+            "Macro-enabled workbook (.xlsm): saving here converts it to .xlsx without macros."
+                .to_string(),
+        );
+    }
     let index = read_xlsx_index(&mut zip);
     if index.entries.is_empty() {
         return Err("Workbook has no sheets".into());
@@ -3640,6 +4032,7 @@ fn read_xlsx_workbook_summary(path: &str) -> Result<WorkbookSummary, Box<dyn Err
     Ok(WorkbookSummary {
         sheets: index.entries.into_iter().map(|(name, _)| name).collect(),
         named_ranges: index.named_ranges,
+        compatibility_warnings,
     })
 }
 
@@ -3676,6 +4069,7 @@ pub fn read_workbook_summary(path: &str) -> Result<WorkbookSummary, Box<dyn Erro
         Ok(WorkbookSummary {
             sheets,
             named_ranges: Vec::new(),
+            compatibility_warnings: legacy_format_warnings(path),
         })
     } else {
         Err("Multi-sheet read supports .xlsx/.xlsm/.xls/.ods (use read_spreadsheet for CSV)".into())
@@ -4227,6 +4621,89 @@ fn apply_sheet_page_setup(
     Ok(())
 }
 
+fn unique_suffix() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn temp_output_path(destination: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let dest_path = Path::new(destination);
+    let file_name = dest_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid output path")?;
+    let parent = dest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    )))
+}
+
+fn replace_output_file(temp: &Path, destination: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let dest_path = Path::new(destination);
+    match std::fs::rename(temp, dest_path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            if !dest_path.exists() {
+                return Err(first_error.into());
+            }
+            // Windows refuses to rename over an existing file. Move the old
+            // file aside temporarily and restore it if the replacement fails.
+            let backup = dest_path.with_file_name(format!(
+                ".{}.bak-{}-{}",
+                dest_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file"),
+                std::process::id(),
+                unique_suffix()
+            ));
+            std::fs::rename(dest_path, &backup)?;
+            match std::fs::rename(temp, dest_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(replace_error) => {
+                    let _ = std::fs::rename(&backup, dest_path);
+                    Err(replace_error.into())
+                }
+            }
+        }
+    }
+}
+
+/// Writes to a sibling temporary file first, then swaps it into place. A
+/// failed write leaves the original destination untouched.
+fn with_atomic_output<T, F>(
+    destination: &str,
+    write_temp: F,
+) -> Result<T, Box<dyn Error + Send + Sync>>
+where
+    F: FnOnce(&Path) -> Result<T, Box<dyn Error + Send + Sync>>,
+{
+    let temp = temp_output_path(destination)?;
+    match write_temp(&temp) {
+        Ok(value) => {
+            if let Err(error) = replace_output_file(&temp, destination) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
 fn write_xlsx_workbook(
     path: &str,
     sheets: &[SheetData],
@@ -4489,8 +4966,10 @@ fn write_xlsx_workbook(
         let adjusted = shift_formula_rows(refers_to, "", &row_shifts);
         let _ = workbook.define_name(name, &adjusted);
     }
-    workbook.save(path)?;
-    Ok(())
+    with_atomic_output(path, |temp| {
+        workbook.save(temp)?;
+        Ok(())
+    })
 }
 
 fn write_xlsx_sheets(path: &str, sheets: &[SheetData]) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -4520,6 +4999,15 @@ pub fn save_workbook_data(path: &str, data: &WorkbookData) -> Result<(), Box<dyn
     }
     Err("Unsupported save format. Use .csv, .xlsx, or .xlsm".into())
 }
+
+/// Writes arbitrary export bytes (for example a locally generated PDF) with
+/// the same atomic replace semantics as workbook saves.
+pub fn write_file_atomic(path: &str, bytes: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    with_atomic_output(path, |temp| {
+        std::fs::write(temp, bytes)?;
+        Ok(())
+    })
+}
 pub fn save_grid(
     out_path: &str,
     columns: &[String],
@@ -4540,8 +5028,10 @@ pub fn save_grid(
             out.push_str(&line);
             out.push('\n');
         }
-        std::fs::write(out_path, out)?;
-        Ok(())
+        with_atomic_output(out_path, |temp| {
+            std::fs::write(temp, out.as_bytes())?;
+            Ok(())
+        })
     } else if lower.ends_with(".xlsx") {
         let mut workbook = Workbook::new();
         let worksheet = workbook.add_worksheet();
@@ -4571,8 +5061,10 @@ pub fn save_grid(
                 }
             }
         }
-        workbook.save(out_path)?;
-        Ok(())
+        with_atomic_output(out_path, |temp| {
+            workbook.save(temp)?;
+            Ok(())
+        })
     } else {
         Err("Unsupported save format. Use .csv or .xlsx".into())
     }
@@ -4584,87 +5076,108 @@ pub async fn export_query(
     out_path: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let df = ctx.sql(sql).await?;
-    if out_path.ends_with(".parquet") {
-        df.write_parquet(out_path, DataFrameWriteOptions::new(), None)
-            .await?;
-    } else if out_path.ends_with(".csv") {
-        df.write_csv(out_path, DataFrameWriteOptions::new(), None)
-            .await?;
-    } else if out_path.ends_with(".xlsx") {
+    let lower = out_path.to_ascii_lowercase();
+    if lower.ends_with(".xlsx") {
         let batches = df.collect().await?;
-        export_batches_to_xlsx(&batches, out_path)?;
-    } else {
+        return export_batches_to_xlsx(&batches, out_path);
+    }
+    if !lower.ends_with(".parquet") && !lower.ends_with(".csv") {
         return Err("Unsupported export format. Use .parquet, .csv, or .xlsx".into());
     }
-    Ok(())
+    let temp = temp_output_path(out_path)?;
+    let temp_string = temp.to_string_lossy().into_owned();
+    let write_result: Result<(), datafusion::error::DataFusionError> = if lower.ends_with(".parquet") {
+        df.write_parquet(&temp_string, DataFrameWriteOptions::new(), None)
+            .await
+            .map(|_| ())
+    } else {
+        df.write_csv(&temp_string, DataFrameWriteOptions::new(), None)
+            .await
+            .map(|_| ())
+    };
+    match write_result {
+        Ok(()) => {
+            if let Err(error) = replace_output_file(&temp, out_path) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error.into())
+        }
+    }
 }
 
 pub fn export_batches_to_xlsx(
     batches: &[RecordBatch],
     out_path: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut workbook = Workbook::new();
-    let worksheet = workbook.add_worksheet();
+    with_atomic_output(out_path, |temp| {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
 
-    if batches.is_empty() {
-        workbook.save(out_path)?;
-        return Ok(());
-    }
-
-    let schema = batches[0].schema();
-    for (col_idx, field) in schema.fields().iter().enumerate() {
-        worksheet.write(0, col_idx as u16, field.name().as_str())?;
-    }
-
-    let mut current_row: u32 = 1;
-    for batch in batches {
-        for r in 0..batch.num_rows() {
-            for c in 0..batch.num_columns() {
-                let col = batch.column(c);
-                if col.is_null(r) {
-                    continue;
-                }
-                match col.data_type() {
-                    DataType::Int64 => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Int64Array>()
-                            .unwrap();
-                        worksheet.write(current_row, c as u16, arr.value(r))?;
-                    }
-                    DataType::Float64 => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Float64Array>()
-                            .unwrap();
-                        worksheet.write(current_row, c as u16, arr.value(r))?;
-                    }
-                    DataType::Boolean => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::BooleanArray>()
-                            .unwrap();
-                        worksheet.write(current_row, c as u16, arr.value(r))?;
-                    }
-                    _ => {
-                        let formatter = ArrayFormatter::try_new(
-                            col.as_ref(),
-                            &FormatOptions::default(),
-                        )?;
-                        worksheet.write(
-                            current_row,
-                            c as u16,
-                            formatter.value(r).to_string().as_str(),
-                        )?;
-                    }
-                }
-            }
-            current_row += 1;
+        if batches.is_empty() {
+            workbook.save(temp)?;
+            return Ok(());
         }
-    }
 
-    workbook.save(out_path)?;
-    Ok(())
+        let schema = batches[0].schema();
+        for (col_idx, field) in schema.fields().iter().enumerate() {
+            worksheet.write(0, col_idx as u16, field.name().as_str())?;
+        }
+
+        let mut current_row: u32 = 1;
+        for batch in batches {
+            for r in 0..batch.num_rows() {
+                for c in 0..batch.num_columns() {
+                    let col = batch.column(c);
+                    if col.is_null(r) {
+                        continue;
+                    }
+                    match col.data_type() {
+                        DataType::Int64 => {
+                            let arr = col
+                                .as_any()
+                                .downcast_ref::<arrow::array::Int64Array>()
+                                .unwrap();
+                            worksheet.write(current_row, c as u16, arr.value(r))?;
+                        }
+                        DataType::Float64 => {
+                            let arr = col
+                                .as_any()
+                                .downcast_ref::<arrow::array::Float64Array>()
+                                .unwrap();
+                            worksheet.write(current_row, c as u16, arr.value(r))?;
+                        }
+                        DataType::Boolean => {
+                            let arr = col
+                                .as_any()
+                                .downcast_ref::<arrow::array::BooleanArray>()
+                                .unwrap();
+                            worksheet.write(current_row, c as u16, arr.value(r))?;
+                        }
+                        _ => {
+                            let formatter = ArrayFormatter::try_new(
+                                col.as_ref(),
+                                &FormatOptions::default(),
+                            )?;
+                            worksheet.write(
+                                current_row,
+                                c as u16,
+                                formatter.value(r).to_string().as_str(),
+                            )?;
+                        }
+                    }
+                }
+                current_row += 1;
+            }
+        }
+
+        workbook.save(temp)?;
+        Ok(())
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -5468,6 +5981,85 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_roundtrip_preserves_alignment_indent_rotation_shrink_and_side_borders() {
+        let path = temp_file("extendedstyle", "xlsx");
+        let mut sheet = SheetData {
+            name: "Styles".to_string(),
+            columns: vec!["A".to_string(), "B".to_string(), "C".to_string(), "D".to_string()],
+            rows: vec![
+                vec!["Top".to_string(), "Rot".to_string(), "Vert".to_string(), "Box".to_string()],
+                vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()],
+            ],
+            row_aligned: true,
+            ..Default::default()
+        };
+        sheet.styles.insert(
+            "0_0".to_string(),
+            SheetCellStyle {
+                valign: Some("top".to_string()),
+                indent: Some(2),
+                rotation: Some(45),
+                shrink: Some(true),
+                border_top: Some(true),
+                ..Default::default()
+            },
+        );
+        sheet.styles.insert(
+            "0_1".to_string(),
+            SheetCellStyle {
+                valign: Some("middle".to_string()),
+                rotation: Some(-30),
+                ..Default::default()
+            },
+        );
+        sheet.styles.insert(
+            "0_2".to_string(),
+            SheetCellStyle {
+                valign: Some("bottom".to_string()),
+                rotation: Some(270),
+                ..Default::default()
+            },
+        );
+        sheet.styles.insert(
+            "0_3".to_string(),
+            SheetCellStyle {
+                border: Some(true),
+                ..Default::default()
+            },
+        );
+
+        save_workbook_sheets(&path, &[sheet]).expect("save extended styles xlsx");
+        let loaded = read_workbook_sheets(&path).expect("read extended styles xlsx");
+        let _ = std::fs::remove_file(&path);
+        let got = &loaded[0];
+
+        let top = got.styles.get("0_0").expect("style 0_0");
+        assert_eq!(top.valign.as_deref(), Some("top"));
+        assert_eq!(top.indent, Some(2));
+        assert_eq!(top.rotation, Some(45));
+        assert_eq!(top.shrink, Some(true));
+        assert_eq!(top.border_top, Some(true));
+        assert_ne!(top.border_right, Some(true));
+        assert_ne!(top.border_bottom, Some(true));
+        assert_ne!(top.border_left, Some(true));
+
+        let rot = got.styles.get("0_1").expect("style 0_1");
+        assert_eq!(rot.valign.as_deref(), Some("middle"));
+        assert_eq!(rot.rotation, Some(-30));
+
+        let vert = got.styles.get("0_2").expect("style 0_2");
+        assert_eq!(vert.valign.as_deref(), Some("bottom"));
+        assert_eq!(vert.rotation, Some(270));
+
+        let boxed = got.styles.get("0_3").expect("style 0_3");
+        assert_eq!(boxed.border, Some(true));
+        assert_eq!(boxed.border_top, Some(true));
+        assert_eq!(boxed.border_right, Some(true));
+        assert_eq!(boxed.border_bottom, Some(true));
+        assert_eq!(boxed.border_left, Some(true));
+    }
+
+    #[test]
     fn xlsm_extension_reads_written_workbook() {
         let xlsx_path = temp_file("xlsm_source", "xlsx");
         let xlsm_path = temp_file("xlsm_copy", "xlsm");
@@ -5497,5 +6089,136 @@ mod tests {
             got.sheets[0].formulas.get("1_1").map(String::as_str),
             Some("=1+1")
         );
+    }
+
+    #[test]
+    fn compatibility_warnings_cover_unsupported_ooxml_parts() {
+        let parts: Vec<String> = [
+            "xl/vbaProject.bin",
+            "xl/pivotTables/pivotTable1.xml",
+            "xl/pivotCache/pivotCacheDefinition1.xml",
+            "xl/tables/table1.xml",
+            "xl/charts/chart1.xml",
+            "xl/drawings/drawing1.xml",
+            "xl/drawings/vmlDrawing1.vml",
+            "xl/media/image1.png",
+            "xl/threadedComments/threadedComment1.xml",
+            "xl/externalLinks/externalLink1.xml",
+            "xl/slicers/slicer1.xml",
+            "xl/activeX/activeX1.xml",
+            "xl/richData/rdrichvalue.xml",
+        ]
+        .into_iter()
+        .map(str::to_ascii_lowercase)
+        .collect();
+        let warnings = compatibility_warnings_for_parts(&parts);
+        for expected in [
+            "VBA macros",
+            "PivotTables",
+            "Excel Tables",
+            "Embedded charts",
+            "Shapes and drawing objects",
+            "Embedded images",
+            "Threaded comments",
+            "External workbook links",
+            "Slicers and timelines",
+            "Form controls",
+            "Rich data types",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(expected)),
+                "missing warning containing {expected:?}: {warnings:?}"
+            );
+        }
+        assert_eq!(warnings.len(), 11, "vml comment drawings must not add a shape warning");
+    }
+
+    #[test]
+    fn compatibility_warnings_ignore_clean_workbook_with_notes() {
+        let path = temp_file("clean_warnings", "xlsx");
+        let mut sheet = SheetData {
+            name: "Notes".to_string(),
+            columns: vec!["A".to_string()],
+            rows: vec![vec!["hello".to_string()]],
+            row_aligned: true,
+            ..Default::default()
+        };
+        sheet.notes.insert("0_0".to_string(), "A supported note".to_string());
+        save_workbook_sheets(&path, &[sheet]).expect("save xlsx with note");
+        let summary = read_workbook_summary(&path).expect("read workbook summary");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            summary.compatibility_warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            summary.compatibility_warnings
+        );
+        assert_eq!(summary.sheets, vec!["Notes".to_string()]);
+    }
+
+    #[test]
+    fn xlsm_summary_and_legacy_formats_report_conversion_warnings() {
+        let xlsx_path = temp_file("xlsm_summary_src", "xlsx");
+        let xlsm_path = temp_file("xlsm_summary_copy", "xlsm");
+        let sheet = SheetData {
+            name: "Data".to_string(),
+            columns: vec!["A".to_string()],
+            rows: vec![vec!["1".to_string()]],
+            row_aligned: true,
+            ..Default::default()
+        };
+        save_workbook_sheets(&xlsx_path, &[sheet]).expect("save xlsx");
+        std::fs::copy(&xlsx_path, &xlsm_path).expect("copy xlsm");
+        let _ = std::fs::remove_file(&xlsx_path);
+
+        let summary = read_workbook_summary(&xlsm_path).expect("read xlsm summary");
+        let _ = std::fs::remove_file(&xlsm_path);
+        assert!(
+            summary
+                .compatibility_warnings
+                .iter()
+                .any(|warning| warning.contains("without macros")),
+            "expected xlsm macro warning, got {:?}",
+            summary.compatibility_warnings
+        );
+
+        assert!(legacy_format_warnings("book.xls")
+            .iter()
+            .any(|warning| warning.contains("Legacy .xls")));
+        assert!(legacy_format_warnings("book.ods")
+            .iter()
+            .any(|warning| warning.contains("OpenDocument")));
+        assert!(legacy_format_warnings("book.xlsx").is_empty());
+    }
+
+    #[test]
+    fn atomic_output_keeps_original_when_write_fails_and_replaces_on_success() {
+        let path = temp_file("atomic_output", "txt");
+        std::fs::write(&path, b"original").expect("write original");
+        let failed: Result<(), Box<dyn Error + Send + Sync>> =
+            with_atomic_output(&path, |temp| -> Result<(), Box<dyn Error + Send + Sync>> {
+                std::fs::write(temp, b"partial")?;
+                Err("simulated failure".into())
+            });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+
+        let replaced: Result<(), Box<dyn Error + Send + Sync>> =
+            with_atomic_output(&path, |temp| -> Result<(), Box<dyn Error + Send + Sync>> {
+                std::fs::write(temp, b"replacement")?;
+                Ok(())
+            });
+        assert!(replaced.is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_file_atomic_writes_bytes_and_replaces() {
+        let path = temp_file("atomic_bytes", "pdf");
+        write_file_atomic(&path, b"first").expect("write first");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        write_file_atomic(&path, b"second").expect("write second");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -30,12 +30,74 @@ import {
 import { formatExcelNumber, isBuiltInNumberFormat } from "./numberFormat";
 import { Icon, type IconName } from "./icons";
 import {
+  AUTOSAVE_STORAGE_KEY,
   detectCurrentRegion,
+  parseAutoSave,
   parseSensitivity,
+  serializeAutoSave,
   serializeSensitivity,
   SENSITIVITY_LEVELS,
   SENSITIVITY_STORAGE_KEY,
+  type SensitivityState,
 } from "./localExtras";
+import {
+  addRecentFile,
+  fileNameFromPath,
+  filterFavoriteFiles,
+  filterRecentFiles,
+  formatRecentFileOpened,
+  loadRecentFiles,
+  removeRecentFile,
+  saveRecentFiles,
+  toggleFavoriteRecentFile,
+  type RecentFileEntry,
+} from "./recentFiles";
+import {
+  greetingForDate,
+  loadProfile,
+  profileInitials,
+  saveProfile,
+  type LocalProfile,
+} from "./localProfile";
+import {
+  loadAppSettings,
+  saveAppSettings,
+  type DefaultSaveFormat,
+} from "./appSettings";
+import {
+  formatFileSize,
+  formatFullTimestamp,
+  normalizeFileMetadata,
+  type FileMetadata,
+} from "./fileDetails";
+import {
+  buildRecoveryDraft,
+  formatRecoveryTime,
+  parseRecoveryDraft,
+  serializeRecoveryDraft,
+} from "./recovery";
+import { buildWorksheetPdf } from "./printExport";
+import {
+  buildFillSeriesValues,
+  computeRangeStats,
+  findSheetErrors,
+  multiLevelSortIndices,
+  solveGoalSeek,
+  transformCellText,
+  transposeMatrix,
+  type SortLevel,
+  type TextTransformMode,
+} from "./excelFeatures";
+import {
+  buildTableStyleMap,
+  CELL_STYLE_PRESETS,
+  cellStylePresetStyle,
+  TABLE_STYLE_PRESETS,
+} from "./stylePresets";
+import {
+  LOCAL_TEMPLATES,
+  getLocalTemplate,
+} from "./templates";
 import {
   buildChartFromMatrix,
   buildChartFromRange,
@@ -87,13 +149,21 @@ type CellStyleMeta = {
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
+  strikethrough?: boolean;
   align?: "left" | "center" | "right";
+  valign?: "top" | "middle" | "bottom";
   color?: string;
   bg?: string;
   numFmt?: string;
   decimals?: number;
   wrap?: boolean;
   border?: boolean;
+  borderTop?: boolean;
+  borderRight?: boolean;
+  borderBottom?: boolean;
+  borderLeft?: boolean;
+  indent?: number;
+  rotation?: number;
   locked?: boolean;
   fontFamily?: string;
   fontSize?: number;
@@ -302,6 +372,7 @@ type SheetState = {
   freezeCols: number;
   freezeRows: number;
   protected?: boolean;
+  tabColor?: string;
   rowAligned?: boolean;
   pageSetup?: PageSetup;
   charts?: EmbeddedChart[];
@@ -2275,18 +2346,177 @@ export default function App() {
   const [appMode, setAppMode] = useState<AppMode>("workbook");
   const [workbookPath, setWorkbookPath] = useState<string | null>(null);
   const [workbookDirty, setWorkbookDirty] = useState<boolean>(false);
-  const [recentFiles, setRecentFiles] = useState<string[]>(() => {
-    try { const raw = localStorage.getItem("sheetdesk.recentFiles"); const arr = raw ? JSON.parse(raw) : []; return Array.isArray(arr) ? arr.filter((x) => typeof x === "string").slice(0, 12) : []; } catch { return []; }
+  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(() => loadRecentFiles());
+  const [fileSection, setFileSection] = useState<"home" | "new" | "open" | "info" | "share" | "export" | "account" | "options">("home");
+  const [fileListTab, setFileListTab] = useState<"recent" | "favorites" | "shared">("recent");
+  const [fileSearchQuery, setFileSearchQuery] = useState<string>("");
+  const [userProfile, setUserProfile] = useState<LocalProfile>(() => loadProfile());
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => {
+    try { return parseAutoSave(localStorage.getItem(AUTOSAVE_STORAGE_KEY)); } catch { return false; }
   });
-  const [zoom, setZoom] = useState<number>(100);
+  const [defaultSaveFormat, setDefaultSaveFormat] = useState<DefaultSaveFormat>(() => loadAppSettings().defaultSaveFormat);
+  const [sensitivityState, setSensitivityState] = useState<SensitivityState>(() => {
+    try { return parseSensitivity(localStorage.getItem(SENSITIVITY_STORAGE_KEY)); } catch { return { level: "Internal", note: "" }; }
+  });
+  const [currentFileMeta, setCurrentFileMeta] = useState<FileMetadata | null>(null);
+  const [recoveryInfo, setRecoveryInfo] = useState<{ savedAt: number; sheetCount: number; workbookPath: string | null } | null>(null);
+  const [zoom, setZoom] = useState<number>(() => loadAppSettings().zoom);
 
   function pushRecentFile(p: string) {
     if (!p) return;
     setRecentFiles((prev) => {
-      const next = [p, ...prev.filter((x) => x !== p)].slice(0, 12);
-      try { localStorage.setItem("sheetdesk.recentFiles", JSON.stringify(next)); } catch {}
+      const next = addRecentFile(prev, p, Date.now());
+      saveRecentFiles(next);
       return next;
     });
+  }
+
+  function updateRecentFiles(next: RecentFileEntry[]) {
+    setRecentFiles(next);
+    saveRecentFiles(next);
+  }
+
+  function openRecentEntry(entry: RecentFileEntry) {
+    if (!confirmDiscardChanges()) return;
+    const lower = entry.path.toLowerCase();
+    setFilePath(entry.path);
+    setActiveTab("Home");
+    void (async () => {
+      setBusy(true); setGridLoading(true);
+      try {
+        if (lower.endsWith(".csv") || lower.endsWith(".xlsx") || lower.endsWith(".xlsm") || lower.endsWith(".xls") || lower.endsWith(".ods")) {
+          await openSpreadsheetPath(entry.path);
+        } else {
+          await applyOpenedDataset(entry.path);
+        }
+      } catch (err) {
+        setError(String(err));
+        setStatus("Failed to open file");
+      } finally {
+        setBusy(false);
+        setGridLoading(false);
+      }
+    })();
+  }
+
+  function persistAppSettingPatch(patch: Parameters<typeof saveAppSettings>[0]) {
+    saveAppSettings(patch);
+  }
+
+  async function onExportPdf() {
+    try {
+      const norm = normalizeResult(rawResult);
+      const maxRows = Math.min(norm.rows.length || 40, 200);
+      const maxCols = Math.min(norm.columns.length || 12, 26);
+      const values: Record<string, string> = {};
+      for (let r = 0; r < maxRows; r++) {
+        for (let c = 0; c < maxCols; c++) {
+          const k = `${r}_${c}`;
+          const raw = k in activeSheet.edits ? activeSheet.edits[k] : norm.rows[r]?.[c];
+          if (raw !== null && raw !== undefined && String(raw) !== "") {
+            values[k] = formatCellValue(raw, activeSheet.styles[k]);
+          }
+        }
+      }
+      const pdf = buildWorksheetPdf({
+        rowIndices: Array.from({ length: maxRows }, (_, i) => i),
+        colIndices: Array.from({ length: maxCols }, (_, i) => i),
+        values,
+        styles: activeSheet.styles,
+        merges: activeSheet.merges,
+        pageSetup: {
+          orientation: pageSetup.orientation,
+          paper: pageSetup.paper,
+          margins: pageSetup.margins,
+          header: pageSetup.header,
+          footer: pageSetup.footer,
+          printGridlines: pageSetup.printGridlines,
+          printHeadings: pageSetup.printHeadings,
+          repeatHeaderRow: pageSetup.repeatHeaderRow,
+          printArea: pageSetup.printArea,
+          scale: pageSetup.scale,
+        },
+      });
+      const outPath = await save({
+        defaultPath: `${fileName.replace(/\.[^.]+$/, "") || "workbook"}.pdf`,
+        filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+      });
+      if (!outPath) return;
+      await invoke("save_pdf_export", { path: outPath, pdf });
+      setStatus(`Saved PDF to ${outPath}`);
+    } catch (err) {
+      setError(String(err));
+      setStatus("Failed to export PDF");
+    }
+  }
+
+  async function saveRecoveryDraftNow() {
+    try {
+      const draft = buildRecoveryDraft({
+        sheets,
+        activeSheetIdx,
+        workbookPath,
+        namedRanges,
+      });
+      await invoke("save_recovery_draft", { draft: serializeRecoveryDraft(draft) });
+      setRecoveryInfo({ savedAt: draft.savedAt, sheetCount: draft.sheets.length, workbookPath: draft.workbookPath });
+      setStatus(`Saved recovery draft (${formatRecoveryTime(draft.savedAt)})`);
+    } catch (err) {
+      setStatus(`Could not save recovery draft: ${String(err)}`);
+    }
+  }
+
+  async function checkAndRecoverDraft(restore: boolean) {
+    try {
+      const raw = await invoke<string | null>("load_recovery_draft");
+      const draft = parseRecoveryDraft<SheetState>(raw);
+      if (!draft) {
+        setRecoveryInfo(null);
+        setStatus("No unsaved recovery drafts found");
+        return;
+      }
+      setRecoveryInfo({ savedAt: draft.savedAt, sheetCount: draft.sheets.length, workbookPath: draft.workbookPath });
+      if (!restore) {
+        setStatus(`Found recovery draft from ${formatRecoveryTime(draft.savedAt)} (${draft.sheets.length} sheet(s))`);
+        return;
+      }
+      if (!window.confirm(`Restore unsaved draft from ${formatRecoveryTime(draft.savedAt)} (${draft.sheets.length} sheet(s))?`)) return;
+      setSheets(draft.sheets);
+      setActiveSheetIdx(draft.activeSheetIdx);
+      activeSheetIdxRef.current = draft.activeSheetIdx;
+      setNamedRanges(draft.namedRanges || []);
+      setWorkbookPath(draft.workbookPath);
+      setWorkbookDirty(true);
+      setAppMode("workbook");
+      setActiveTab("Home");
+      setStatus(`Restored recovery draft from ${formatRecoveryTime(draft.savedAt)}`);
+    } catch (err) {
+      setStatus(`Could not load recovery draft: ${String(err)}`);
+    }
+  }
+
+  async function clearRecoveryDraftNow() {
+    try {
+      await invoke("clear_recovery_draft");
+      setRecoveryInfo(null);
+      setStatus("Cleared recovery draft");
+    } catch (err) {
+      setStatus(`Could not clear recovery draft: ${String(err)}`);
+    }
+  }
+
+  async function refreshCurrentFileInfo() {
+    const target = appMode === "workbook" ? workbookPath : filePath;
+    if (!target) {
+      setCurrentFileMeta(null);
+      return;
+    }
+    try {
+      const meta = normalizeFileMetadata(await invoke("inspect_file", { path: target }));
+      setCurrentFileMeta(meta);
+    } catch {
+      setCurrentFileMeta(null);
+    }
   }
   function confirmDiscardChanges(): boolean {
     if (!workbookDirty) return true;
@@ -2332,6 +2562,27 @@ export default function App() {
   const [showCfManager, setShowCfManager] = useState<boolean>(false);
   const [chartType, setChartType] = useState<ChartType>("column");
   const [showCommentsPane, setShowCommentsPane] = useState<boolean>(false);
+  const [showFunctionPicker, setShowFunctionPicker] = useState<boolean>(false);
+  const [fnPickerSearch, setFnPickerSearch] = useState<string>("");
+  const [fnPickerCategory, setFnPickerCategory] = useState<string>("All");
+  const [showCellStylesGallery, setShowCellStylesGallery] = useState<boolean>(false);
+  const [showTableStylesGallery, setShowTableStylesGallery] = useState<boolean>(false);
+  const [tableStyleHasHeader, setTableStyleHasHeader] = useState<boolean>(true);
+  const [showMultiSortDialog, setShowMultiSortDialog] = useState<boolean>(false);
+  const [multiSortHasHeader, setMultiSortHasHeader] = useState<boolean>(true);
+  const [multiSortLevels, setMultiSortLevels] = useState<SortLevel[]>([
+    { col: 0, direction: "ASC" },
+    { col: 1, direction: "ASC" },
+    { col: 2, direction: "ASC" },
+  ]);
+  const [multiSortEnabled, setMultiSortEnabled] = useState<boolean[]>([true, false, false]);
+  const [showGoalSeekDialog, setShowGoalSeekDialog] = useState<boolean>(false);
+  const [goalSeekSetRef, setGoalSeekSetRef] = useState<string>("");
+  const [goalSeekTarget, setGoalSeekTarget] = useState<string>("0");
+  const [goalSeekChangingRef, setGoalSeekChangingRef] = useState<string>("");
+  const [sheetTabMenu, setSheetTabMenu] = useState<{ x: number; y: number; idx: number } | null>(null);
+  const [openRibbonMenu, setOpenRibbonMenu] = useState<null | "paste" | "borders" | "cells" | "autosum" | "clear" | "fill" | "case">(null);
+  const [errorCheckIndex, setErrorCheckIndex] = useState<number>(0);
   /* ---------- Insert feature state ---------- */
   const [showPivotDialog, setShowPivotDialog] = useState<boolean>(false);
   const [pivotDraft, setPivotDraft] = useState<{ sourceRef: string; locationRef: string; rows: string[]; columns: string[]; values: string[]; filters: string[] }>({
@@ -2822,11 +3073,12 @@ export default function App() {
     setStatus(`Inserted ${placements.length} ${sparklineDraft.type} sparkline${placements.length === 1 ? "" : "s"}`);
   }
 
-  function formatSelectionAsTable() {
+  function applyTableStylePreset(styleId: string) {
     if (appMode !== "workbook") {
       setStatus("Format as Table is available in Workbook mode");
       return;
     }
+    if (guardProtected("format table")) return;
     const rect = selectedDataRect();
     let matrix: unknown[][];
     try {
@@ -2835,39 +3087,34 @@ export default function App() {
       setStatus(String(err));
       return;
     }
-    if (matrix.every((row) => row.every((cell) => cell === null || cell === undefined || String(cell).trim() === ""))) {
-      setStatus("Format as Table: select a range that contains data");
-      return;
-    }
     const headers = getFieldNames(featureSource(), rect);
-    const tableName = `Table${(activeSheet.tables?.length || 0) + 1}`;
+    const patchMap = buildTableStyleMap(rect, styleId, tableStyleHasHeader);
     const nextStyles = { ...activeSheet.styles };
-    const width = rect.c2 - rect.c1 + 1;
-    for (let c = 0; c < width; c++) {
-      const key = `${rect.r1}_${rect.c1 + c}`;
-      nextStyles[key] = { ...(nextStyles[key] || {}), bold: true, color: "#ffffff", bg: t.accent };
+    for (const [key, patch] of Object.entries(patchMap)) {
+      nextStyles[key] = { ...(nextStyles[key] || {}), ...patch };
     }
-    const dataRowCount = Math.min(rect.r2 - rect.r1, 400);
-    for (let r = 1; r <= dataRowCount; r++) {
-      for (let c = 0; c < width; c++) {
-        const key = `${rect.r1 + r}_${rect.c1 + c}`;
-        const existing = nextStyles[key];
-        if (existing?.bg) continue;
-        if (r % 2 === 0) nextStyles[key] = { ...(existing || {}), bg: "#f3f8f5" };
-      }
-    }
+    const preset = TABLE_STYLE_PRESETS.find((p) => p.id === styleId);
+    const tableName = `Table${(activeSheet.tables?.length || 0) + 1}`;
     const columnsNames = matrix[0]?.map((v, i) => String(v ?? "").trim() || `Column${i + 1}`) || headers;
     pushHistory();
     updateActiveSheet({
       tables: [
         ...(activeSheet.tables || []),
-        { id: String(Date.now()), name: tableName, ref: rectToRef(rect), styleId: "TableStyleMedium2", hasHeader: true, columns: columnsNames },
+        { id: String(Date.now()), name: tableName, ref: rectToRef(rect), styleId: preset?.label || styleId, hasHeader: tableStyleHasHeader, columns: columnsNames },
       ],
       styles: nextStyles,
     });
-    setBandedRows(true);
     setWorkbookDirty(true);
-    setStatus(`Formatted ${rectToRef(rect)} as ${tableName} (${columnsNames.length} columns)`);
+    setShowTableStylesGallery(false);
+    setStatus(`Applied ${preset?.label || styleId} to ${rectToRef(rect)}`);
+  }
+
+  function formatSelectionAsTable() {
+    if (appMode !== "workbook") {
+      setStatus("Format as Table is available in Workbook mode");
+      return;
+    }
+    setShowTableStylesGallery(true);
   }
 
   function resolveSourceRect(sourceRef: string): FeatureRect | null {
@@ -3648,7 +3895,7 @@ export default function App() {
 
   const activeCellStyle = activeSheet.styles[`${activeCellPos.row}_${activeCellPos.col}`] ?? {};
 
-  function autoSum() {
+  function autoSum(fnName: "SUM" | "AVERAGE" | "COUNT" | "MAX" | "MIN" = "SUM") {
     if (appMode !== "workbook") { setStatus("AutoSum is available in workbook mode."); return; }
     const r = activeCellPos.row;
     const c = activeCellPos.col;
@@ -3668,14 +3915,14 @@ export default function App() {
     if (r > 0 && isNumericAt(r - 1, c)) {
       let start = r - 1;
       while (start > 0 && isNumericAt(start - 1, c)) start--;
-      formula = `=SUM(${colIndexToLetter(c)}${start + 1}:${colIndexToLetter(c)}${r})`;
+      formula = `=${fnName}(${colIndexToLetter(c)}${start + 1}:${colIndexToLetter(c)}${r})`;
     } else if (c > 0 && isNumericAt(r, c - 1)) {
       let start = c - 1;
       while (start > 0 && isNumericAt(r, start - 1)) start--;
-      formula = `=SUM(${colIndexToLetter(start)}${r + 1}:${colIndexToLetter(c)}${r + 1})`;
+      formula = `=${fnName}(${colIndexToLetter(start)}${r + 1}:${colIndexToLetter(c)}${r + 1})`;
     }
     if (!formula) {
-      setStatus("AutoSum: no numeric cells directly above or left of the active cell");
+      setStatus(`Auto${fnName === "SUM" ? "Sum" : fnName}: no numeric cells directly above or left of the active cell`);
       return;
     }
     pushHistory();
@@ -3698,7 +3945,346 @@ export default function App() {
       setFormulaResult(`${formula}  ->  ${formatFormulaResult(value)}`);
     }
     setWorkbookDirty(true);
-    setStatus(`AutoSum ${colIndexToLetter(c)}${r + 1}: ${formula}`);
+    setStatus(`${fnName} ${colIndexToLetter(c)}${r + 1}: ${formula}`);
+  }
+
+  function applyLocalTemplate(templateId: string) {
+    const tpl = getLocalTemplate(templateId);
+    if (!tpl) return;
+    if (!confirmDiscardChanges()) return;
+    const loaded: SheetState[] = tpl.sheets.map((ts) => {
+      const colCount = Math.max(12, ts.columns.length);
+      const cols: ColumnMeta[] = Array.from({ length: colCount }, (_, i) => ({ name: colIndexToLetter(i) }));
+      const rowCount = Math.max(60, ts.rows.length);
+      const dataRows: unknown[][] = Array.from({ length: rowCount }, (_, r) =>
+        Array.from({ length: colCount }, (_, c) => ts.rows[r]?.[c] ?? ""),
+      );
+      const colWidths: Record<string, number> = {};
+      if (ts.colWidths) {
+        ts.columns.forEach((name, idx) => {
+          const w = ts.colWidths?.[name];
+          if (typeof w === "number" && Number.isFinite(w)) {
+            colWidths[colIndexToLetter(idx)] = w;
+          }
+        });
+      }
+      return {
+        name: ts.name,
+        sql: SQL_PRESETS[0].sql,
+        sort: null,
+        offset: 0,
+        edits: {},
+        spillSources: {},
+        styles: ts.styles ? { ...ts.styles } : {},
+        formulas: {},
+        colWidths,
+        rowHeights: {},
+        hiddenCols: [],
+        hiddenRows: [],
+        validations: {},
+        notes: {},
+        cfRules: [],
+        merges: [],
+        freezeCols: 0,
+        freezeRows: 0,
+        rowAligned: true,
+        loaded: true,
+        charts: [],
+        images: [],
+        tables: [],
+        pivotTables: [],
+        sparklines: [],
+        slicers: [],
+        timelines: [],
+        textBoxes: [],
+        shapes: [],
+        checkboxes: [],
+        formControls: [],
+        symbols: [],
+        drawings: [],
+        data: { columns: cols, rows: dataRows, total_rows: dataRows.length, elapsed_ms: 0 },
+      };
+    });
+    setAppMode("workbook");
+    setWorkbookPath("");
+    setFilePath("");
+    setNamedRanges([]);
+    setSheets(loaded);
+    setActiveSheetIdx(0);
+    activeSheetIdxRef.current = 0;
+    setHistory([]);
+    setFuture([]);
+    setError(null);
+    setWorkbookDirty(true);
+    setActiveTab("Home");
+    setStatus(`Created workbook from template: ${tpl.name}`);
+  }
+
+  function applyBorderPreset(preset: "all" | "outside" | "top" | "bottom" | "top-bottom" | "none") {
+    if (appMode === "workbook" && guardProtected("format borders")) return;
+    const rect = selectionRange ?? { r1: activeCellPos.row, c1: activeCellPos.col, r2: activeCellPos.row, c2: activeCellPos.col };
+    pushHistory();
+    const nextStyles = { ...activeSheet.styles };
+    for (let r = rect.r1; r <= rect.r2; r++) {
+      for (let c = rect.c1; c <= rect.c2; c++) {
+        const key = `${r}_${c}`;
+        const cur = nextStyles[key] ?? {};
+        if (preset === "all") {
+          nextStyles[key] = { ...cur, border: true, borderTop: undefined, borderRight: undefined, borderBottom: undefined, borderLeft: undefined };
+        } else if (preset === "none") {
+          nextStyles[key] = { ...cur, border: false, borderTop: false, borderRight: false, borderBottom: false, borderLeft: false };
+        } else if (preset === "outside") {
+          nextStyles[key] = {
+            ...cur,
+            border: false,
+            borderTop: r === rect.r1 ? true : cur.borderTop,
+            borderBottom: r === rect.r2 ? true : cur.borderBottom,
+            borderLeft: c === rect.c1 ? true : cur.borderLeft,
+            borderRight: c === rect.c2 ? true : cur.borderRight,
+          };
+        } else if (preset === "top") {
+          nextStyles[key] = { ...cur, border: false, borderTop: true };
+        } else if (preset === "bottom") {
+          nextStyles[key] = { ...cur, border: false, borderBottom: true };
+        } else if (preset === "top-bottom") {
+          nextStyles[key] = { ...cur, border: false, borderTop: true, borderBottom: true };
+        }
+      }
+    }
+    updateActiveSheet({ styles: nextStyles });
+    if (appMode === "workbook") setWorkbookDirty(true);
+    setStatus(`Applied ${preset} border`);
+  }
+
+  function applyCellStylePresetById(id: string) {
+    const patch = cellStylePresetStyle(id);
+    if (!patch) return;
+    if (appMode === "workbook" && guardProtected("apply cell style")) return;
+    pushHistory();
+    const nextStyles = { ...activeSheet.styles };
+    for (const { row, col } of selectionCells()) {
+      const key = `${row}_${col}`;
+      nextStyles[key] = id === "normal" ? {} : { ...(nextStyles[key] ?? {}), ...patch };
+    }
+    updateActiveSheet({ styles: nextStyles });
+    if (appMode === "workbook") setWorkbookDirty(true);
+    setShowCellStylesGallery(false);
+    setStatus(`Applied cell style: ${CELL_STYLE_PRESETS.find((p) => p.id === id)?.label || id}`);
+  }
+
+  function pasteFormatsOnly() {
+    if (appMode !== "workbook") { setStatus("Paste formats is available in workbook mode"); return; }
+    const clip = clipboardRef.current;
+    if (!clip) { setStatus("Copy a cell first to paste formats"); return; }
+    if (guardProtected("paste formats")) return;
+    pushHistory();
+    const anchorRow = selectionRange ? selectionRange.r1 : activeCellPos.row;
+    const anchorCol = selectionRange ? selectionRange.c1 : activeCellPos.col;
+    const nextStyles = { ...activeSheet.styles };
+    ensureSheetSize(anchorRow + clip.rows, anchorCol + clip.cols);
+    for (let rr = 0; rr < clip.rows; rr++) {
+      for (let cc = 0; cc < clip.cols; cc++) {
+        const src = clip.cells[rr]?.[cc];
+        if (!src) continue;
+        nextStyles[`${anchorRow + rr}_${anchorCol + cc}`] = src.style ? { ...src.style } : {};
+      }
+    }
+    updateActiveSheet({ styles: nextStyles });
+    setWorkbookDirty(true);
+    setStatus("Pasted formatting only");
+  }
+
+  function transposeSelectionInPlace() {
+    if (appMode !== "workbook") { setStatus("Transpose is available in workbook mode"); return; }
+    if (guardProtected("transpose cells")) return;
+    const rect = selectionRange;
+    if (!rect || (rect.r1 === rect.r2 && rect.c1 === rect.c2)) {
+      setStatus("Select a multi-cell range to transpose");
+      return;
+    }
+    const norm = normalizeResult(rawResult);
+    const matrix: Array<Array<{ value: unknown; formula?: string; style?: CellStyleMeta }>> = [];
+    for (let r = rect.r1; r <= rect.r2; r++) {
+      const rowItems: Array<{ value: unknown; formula?: string; style?: CellStyleMeta }> = [];
+      for (let c = rect.c1; c <= rect.c2; c++) {
+        const k = `${r}_${c}`;
+        rowItems.push({
+          value: k in activeSheet.edits ? activeSheet.edits[k] : norm.rows[r]?.[c] ?? "",
+          formula: activeSheet.formulas?.[k],
+          style: activeSheet.styles[k],
+        });
+      }
+      matrix.push(rowItems);
+    }
+    const transposed = transposeMatrix(matrix);
+    pushHistory();
+    const nextEdits = { ...activeSheet.edits };
+    const nextFormulas = { ...(activeSheet.formulas || {}) };
+    const nextStyles = { ...activeSheet.styles };
+    ensureSheetSize(rect.r1 + transposed.length, rect.c1 + (transposed[0]?.length || 0));
+    // Clear original range before writing transposed shape.
+    for (let r = rect.r1; r <= rect.r2; r++) {
+      for (let c = rect.c1; c <= rect.c2; c++) {
+        const k = `${r}_${c}`;
+        nextEdits[k] = "";
+        delete nextFormulas[k];
+      }
+    }
+    transposed.forEach((rowItems, rOff) => {
+      rowItems.forEach((item, cOff) => {
+        const dr = rect.r1 + rOff;
+        const dc = rect.c1 + cOff;
+        const dk = `${dr}_${dc}`;
+        nextEdits[dk] = item.value;
+        if (item.formula) nextFormulas[dk] = item.formula;
+        if (item.style) nextStyles[dk] = { ...item.style };
+      });
+    });
+    updateActiveSheet({ edits: nextEdits, formulas: nextFormulas, styles: nextStyles });
+    setSelectionRange({ r1: rect.r1, c1: rect.c1, r2: rect.r1 + transposed.length - 1, c2: rect.c1 + (transposed[0]?.length || 1) - 1 });
+    setWorkbookDirty(true);
+    setStatus(`Transposed range (${transposed.length}×${transposed[0]?.length || 0})`);
+  }
+
+  function applyTextTransform(mode: TextTransformMode) {
+    if (appMode !== "workbook") { setStatus("Text transform is available in workbook mode"); return; }
+    if (guardProtected("transform text")) return;
+    const norm = normalizeResult(rawResult);
+    pushHistory();
+    const nextEdits = { ...activeSheet.edits };
+    let changed = 0;
+    for (const { row, col } of selectionCells()) {
+      const k = `${row}_${col}`;
+      if (activeSheet.formulas?.[k]) continue;
+      const raw = k in activeSheet.edits ? activeSheet.edits[k] : norm.rows[row]?.[col];
+      if (raw === null || raw === undefined || String(raw) === "") continue;
+      const next = transformCellText(raw, mode);
+      if (next !== String(raw)) {
+        nextEdits[k] = next;
+        changed++;
+      }
+    }
+    updateActiveSheet({ edits: nextEdits });
+    setWorkbookDirty(true);
+    setStatus(`Text ${mode}: updated ${changed} cell(s)`);
+  }
+
+  function fillUp() {
+    if (appMode !== "workbook") { setStatus("Fill is available in workbook mode."); return; }
+    const baseRect = selectionRange ?? { r1: activeCellPos.row, c1: activeCellPos.col, r2: activeCellPos.row, c2: activeCellPos.col };
+    if (baseRect.r2 <= baseRect.r1) { setStatus("Select multiple rows to Fill Up"); return; }
+    applyFill(
+      { r1: baseRect.r2, c1: baseRect.c1, r2: baseRect.r2, c2: baseRect.c2 },
+      { r1: baseRect.r1, c1: baseRect.c1, r2: baseRect.r2, c2: baseRect.c2 },
+      `Filled up (${baseRect.r2 - baseRect.r1} row(s))`,
+    );
+  }
+
+  function fillLeft() {
+    if (appMode !== "workbook") { setStatus("Fill is available in workbook mode."); return; }
+    const baseRect = selectionRange ?? { r1: activeCellPos.row, c1: activeCellPos.col, r2: activeCellPos.row, c2: activeCellPos.col };
+    if (baseRect.c2 <= baseRect.c1) { setStatus("Select multiple columns to Fill Left"); return; }
+    applyFill(
+      { r1: baseRect.r1, c1: baseRect.c2, r2: baseRect.r2, c2: baseRect.c2 },
+      { r1: baseRect.r1, c1: baseRect.c1, r2: baseRect.r2, c2: baseRect.c2 },
+      `Filled left (${baseRect.c2 - baseRect.c1} column(s))`,
+    );
+  }
+
+  function fillSeriesLinear() {
+    if (appMode !== "workbook") { setStatus("Fill Series is available in workbook mode"); return; }
+    if (guardProtected("fill series")) return;
+    const rect = selectionRange;
+    if (!rect || (rect.r1 === rect.r2 && rect.c1 === rect.c2)) {
+      setStatus("Select a range of cells starting with the first value to fill a series");
+      return;
+    }
+    const stepRaw = window.prompt("Step value for linear series:", "1");
+    if (stepRaw === null) return;
+    const step = Number(stepRaw);
+    if (!Number.isFinite(step)) { setStatus("Invalid step value"); return; }
+    const norm = normalizeResult(rawResult);
+    pushHistory();
+    const nextEdits = { ...activeSheet.edits };
+    const nextFormulas = { ...(activeSheet.formulas || {}) };
+    const vertical = (rect.r2 - rect.r1) >= (rect.c2 - rect.c1);
+    if (vertical) {
+      for (let c = rect.c1; c <= rect.c2; c++) {
+        const startKey = `${rect.r1}_${c}`;
+        const startVal = startKey in activeSheet.edits ? activeSheet.edits[startKey] : norm.rows[rect.r1]?.[c] ?? "";
+        const series = buildFillSeriesValues(startVal, rect.r2 - rect.r1 + 1, step);
+        series.forEach((v, i) => {
+          const dk = `${rect.r1 + i}_${c}`;
+          delete nextFormulas[dk];
+          nextEdits[dk] = v;
+        });
+      }
+    } else {
+      for (let r = rect.r1; r <= rect.r2; r++) {
+        const startKey = `${r}_${rect.c1}`;
+        const startVal = startKey in activeSheet.edits ? activeSheet.edits[startKey] : norm.rows[r]?.[rect.c1] ?? "";
+        const series = buildFillSeriesValues(startVal, rect.c2 - rect.c1 + 1, step);
+        series.forEach((v, i) => {
+          const dk = `${r}_${rect.c1 + i}`;
+          delete nextFormulas[dk];
+          nextEdits[dk] = v;
+        });
+      }
+    }
+    updateActiveSheet({ edits: nextEdits, formulas: nextFormulas });
+    setWorkbookDirty(true);
+    setStatus(`Filled linear series (step ${step})`);
+  }
+
+  function runErrorCheck() {
+    const errors = findSheetErrors(rows, activeSheet.edits);
+    if (errors.length === 0) {
+      setErrorCheckIndex(0);
+      setStatus("Error check complete: no formula errors found on this sheet");
+      return;
+    }
+    const idx = errorCheckIndex % errors.length;
+    const hit = errors[idx];
+    setErrorCheckIndex((idx + 1) % errors.length);
+    selectCell(hit.row, hit.col);
+    setStatus(`Error ${idx + 1}/${errors.length}: ${hit.value} at ${colIndexToLetter(hit.col)}${hit.row + 1}`);
+  }
+
+  function recalculateWorkbookNow() {
+    if (appMode !== "workbook") {
+      void runPage(activeSheet.offset, limit, activeSheet.sql, activeSheet.sort);
+      return;
+    }
+    pushHistory();
+    setSheets((prev) => recomputeWorkbookFormulas(prev, namedRanges));
+    setStatus("Workbook recalculated");
+  }
+
+  function deleteActiveCellNote() {
+    if (appMode === "workbook" && guardProtected("delete notes")) return;
+    const key = `${activeCellPos.row}_${activeCellPos.col}`;
+    if (!(activeSheet.notes || {})[key]) {
+      setStatus(`No note on ${activeCellRef}`);
+      return;
+    }
+    const notes = { ...(activeSheet.notes || {}) };
+    delete notes[key];
+    pushHistory();
+    updateActiveSheet({ notes });
+    if (appMode === "workbook") setWorkbookDirty(true);
+    setStatus(`Removed note from ${activeCellRef}`);
+  }
+
+  function clearSelectionFormats() {
+    if (appMode === "workbook" && guardProtected("clear formats")) return;
+    pushHistory();
+    const nextStyles = { ...activeSheet.styles };
+    for (const { row, col } of selectionCells()) {
+      delete nextStyles[`${row}_${col}`];
+    }
+    updateActiveSheet({ styles: nextStyles });
+    if (appMode === "workbook") setWorkbookDirty(true);
+    setStatus("Cleared formatting");
   }
 
   const schemaSummary = useMemo(() => {
@@ -4348,6 +4934,116 @@ export default function App() {
     });
     setWorkbookDirty(true);
     setStatus(`Sorted ${direction === "ASC" ? "A→Z" : "Z→A"} by column ${colIndexToLetter(colIdx)}${sortStart === 1 ? " (header row kept)" : ""}`);
+  }
+
+  function applyMultiLevelSort() {
+    if (appMode !== "workbook") {
+      setStatus("Multi-level sort is available in workbook mode");
+      return;
+    }
+    if (guardProtected("sort rows")) return;
+    const levels = multiSortLevels.filter((_, idx) => multiSortEnabled[idx]);
+    if (levels.length === 0) {
+      setStatus("Enable at least one sort level");
+      return;
+    }
+    const norm = normalizeResult(rawResult);
+    if (norm.rows.length < 2) return;
+    const startRow = multiSortHasHeader ? 1 : 0;
+    const getCellText = (rr: number, cc: number) => {
+      const k = `${rr}_${cc}`;
+      const v = k in activeSheet.edits ? activeSheet.edits[k] : norm.rows[rr]?.[cc];
+      return v === null || v === undefined ? "" : String(v);
+    };
+    const indices = multiLevelSortIndices(norm.rows.length, startRow, levels, getCellText);
+    const oldToNew = new Map<number, number>();
+    for (let r = 0; r < startRow; r++) oldToNew.set(r, r);
+    indices.forEach((oldR, j) => oldToNew.set(oldR, startRow + j));
+    const newRows = norm.rows.map((row, r) => [...(r < startRow ? row : norm.rows[indices[r - startRow]])]);
+    const remapEntries = <T,>(obj: Record<string, T>, translate = false): Record<string, T> => {
+      const out: Record<string, T> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        const [rStr, cStr] = k.split("_");
+        const oldR = Number(rStr);
+        const newR = oldToNew.get(oldR);
+        if (newR === undefined) continue;
+        out[`${newR}_${cStr}`] = translate && typeof v === "string"
+          ? (translateFormula(v, newR - oldR, 0) as unknown as T)
+          : v;
+      }
+      return out;
+    };
+    pushHistory();
+    setRawResult({ columns: norm.columns, rows: newRows, total_rows: newRows.length, elapsed_ms: 0 });
+    updateActiveSheet({
+      edits: remapEntries(activeSheet.edits),
+      formulas: remapEntries(activeSheet.formulas || {}, true),
+      styles: remapEntries(activeSheet.styles),
+      validations: remapEntries(activeSheet.validations || {}),
+      notes: remapEntries(activeSheet.notes || {}),
+    });
+    setWorkbookDirty(true);
+    setShowMultiSortDialog(false);
+    const summary = levels.map((lv) => `${colIndexToLetter(lv.col)} ${lv.direction === "ASC" ? "A→Z" : "Z→A"}`).join(", ");
+    setStatus(`Sorted by ${summary}${multiSortHasHeader ? " (header kept)" : ""}`);
+  }
+
+  function runGoalSeekSolver() {
+    if (appMode !== "workbook") {
+      setStatus("Goal Seek is available in workbook mode");
+      return;
+    }
+    if (guardProtected("run Goal Seek")) return;
+    const setPos = parseCellRef(goalSeekSetRef);
+    const chgPos = parseCellRef(goalSeekChangingRef);
+    const target = Number(goalSeekTarget);
+    if (!setPos || !chgPos) {
+      setStatus("Goal Seek: enter valid cell references (e.g. C5 and B2)");
+      return;
+    }
+    if (!Number.isFinite(target)) {
+      setStatus("Goal Seek: enter a valid numeric target value");
+      return;
+    }
+    const setKey = `${setPos.row}_${setPos.col}`;
+    const chgKey = `${chgPos.row}_${chgPos.col}`;
+    const formula = activeSheet.formulas?.[setKey];
+    if (!formula) {
+      setStatus(`Goal Seek: target cell ${goalSeekSetRef.toUpperCase()} must contain a formula`);
+      return;
+    }
+    const norm = normalizeResult(rawResult);
+    const rawGuess = chgKey in activeSheet.edits ? activeSheet.edits[chgKey] : norm.rows[chgPos.row]?.[chgPos.col];
+    const initialGuess = Number.isFinite(Number(rawGuess)) && String(rawGuess ?? "").trim() !== "" ? Number(rawGuess) : 0;
+
+    const evalAt = (x: number): number => {
+      const trialEdits = { ...activeSheet.edits, [chgKey]: x };
+      delete trialEdits[setKey];
+      const ctx = makeEvalContext(sheets, activeSheetIdx, undefined, namedRanges, trialEdits, undefined, setPos.row, setPos.col);
+      const val = evaluateFormulaValue(formula, ctx);
+      if (isFormulaError(val)) return NaN;
+      const n = Number(formulaValueToCellValue(val));
+      return Number.isFinite(n) ? n : NaN;
+    };
+
+    const res = solveGoalSeek(evalAt, target, initialGuess);
+    const roundedX = Number.isInteger(res.x) ? res.x : Number(res.x.toFixed(6));
+    pushHistory();
+    const nextEdits = { ...activeSheet.edits, [chgKey]: roundedX };
+    const nextFormulas = { ...(activeSheet.formulas || {}) };
+    delete nextFormulas[chgKey];
+    const ctx = makeEvalContext(sheets, activeSheetIdx, undefined, namedRanges, nextEdits, undefined, setPos.row, setPos.col);
+    const outVal = evaluateFormulaValue(formula, ctx);
+    nextEdits[setKey] = formulaValueToCellValue(outVal);
+    updateActiveSheet({ edits: nextEdits, formulas: nextFormulas });
+    setSheets((prev) => recomputeWorkbookFormulas(prev.map((sh, i) => (i === activeSheetIdx ? { ...sh, edits: nextEdits, formulas: nextFormulas } : sh)), namedRanges));
+    setWorkbookDirty(true);
+    setShowGoalSeekDialog(false);
+    if (res.converged) {
+      setStatus(`Goal Seek converged: ${colIndexToLetter(chgPos.col)}${chgPos.row + 1} = ${roundedX} → ${colIndexToLetter(setPos.col)}${setPos.row + 1} = ${res.fx.toFixed(4)}`);
+    } else {
+      setStatus(`Goal Seek best estimate: ${colIndexToLetter(chgPos.col)}${chgPos.row + 1} = ${roundedX} (diff ${res.error.toExponential(2)})`);
+    }
   }
 
   function resetWorkbookViewState() {
@@ -5349,19 +6045,15 @@ export default function App() {
 
   const rangeStats = useMemo(() => {
     if (!selectionRange) return null;
-    const nums: number[] = [];
+    const values: unknown[] = [];
     for (let r = selectionRange.r1; r <= selectionRange.r2; r++) {
       for (let c = selectionRange.c1; c <= selectionRange.c2; c++) {
         const key = `${r}_${c}`;
         const base = rows[r]?.[c];
-        const v = key in activeSheet.edits ? activeSheet.edits[key] : base;
-        const n = Number(v);
-        if (Number.isFinite(n) && String(v ?? "").trim() !== "") nums.push(n);
+        values.push(key in activeSheet.edits ? activeSheet.edits[key] : base);
       }
     }
-    if (nums.length === 0) return null;
-    const sum = nums.reduce((a, b) => a + b, 0);
-    return { count: nums.length, sum, avg: sum / nums.length };
+    return computeRangeStats(values);
   }, [selectionRange, rows, activeSheet.edits]);
 
   function rowIndexForDomRow(rowEl: HTMLElement | null): number | null {
@@ -6080,7 +6772,9 @@ export default function App() {
           const style: Record<string, string> = {};
           if (meta?.bold) style.fontWeight = "700";
           if (meta?.italic) style.fontStyle = "italic";
-          if (meta?.underline) style.textDecoration = "underline";
+          if (meta?.underline && meta?.strikethrough) style.textDecoration = "underline line-through";
+          else if (meta?.underline) style.textDecoration = "underline";
+          else if (meta?.strikethrough) style.textDecoration = "line-through";
           if (meta?.fontFamily) style.fontFamily = meta.fontFamily;
           if (meta?.fontSize) style.fontSize = `${meta.fontSize}px`;
           if (meta?.color) style.color = meta.color;
@@ -6089,6 +6783,18 @@ export default function App() {
           else if (bandedRows && rr != null && rr % 2 === 1) style.backgroundColor = "#f7f9fb";
           if (meta?.wrap) { style.whiteSpace = "normal"; style.lineHeight = "1.3"; }
           if (meta?.border) { style.border = "1px solid #666"; }
+          if (meta?.borderTop !== undefined) style.borderTop = meta.borderTop ? "1px solid #333" : "none";
+          if (meta?.borderRight !== undefined) style.borderRight = meta.borderRight ? "1px solid #333" : "none";
+          if (meta?.borderBottom !== undefined) style.borderBottom = meta.borderBottom ? "1px solid #333" : "none";
+          if (meta?.borderLeft !== undefined) style.borderLeft = meta.borderLeft ? "1px solid #333" : "none";
+          if (meta?.valign) {
+            style.display = "flex";
+            style.alignItems = meta.valign === "top" ? "flex-start" : meta.valign === "bottom" ? "flex-end" : "center";
+            style.justifyContent = meta.align === "center" ? "center" : meta.align === "right" ? "flex-end" : "flex-start";
+          }
+          if (meta?.indent) {
+            style.paddingLeft = `${Math.max(4, meta.indent * 10)}px`;
+          }
           if (meta?.align) {
             style.textAlign = meta.align;
           } else if (toNumericCellValue(params.value, !!meta?.numFmt) !== null) {
@@ -7207,13 +7913,13 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
   return (
-    <div className="app-shell" onClick={() => { setContextMenu(null); setNameBoxOpen(false); }} style={{ position: "relative", display: "flex", flexDirection: "column", height: "100vh", width: "100vw", overflow: "hidden", fontFamily: '"Segoe UI", "Segoe UI Variable", system-ui, sans-serif', backgroundColor: "#f3f2f1", color: "#201f1e" }}>
+    <div className="app-shell" onClick={() => { setContextMenu(null); setNameBoxOpen(false); setOpenRibbonMenu(null); setSheetTabMenu(null); }} style={{ position: "relative", display: "flex", flexDirection: "column", height: "100vh", width: "100vw", overflow: "hidden", fontFamily: '"Segoe UI", "Segoe UI Variable", system-ui, sans-serif', backgroundColor: "#f3f2f1", color: "#201f1e" }}>
       <div className="app-topbar" style={{ height: 40, background: `linear-gradient(180deg, ${t.accent} 0%, ${t.accentDark} 100%)`, color: "#fff", display: "flex", alignItems: "center", padding: "0 12px", gap: 8, fontSize: 13, flexShrink: 0, boxShadow: "0 1px 2px rgba(0,0,0,0.12)" }}>
         <div className="app-logo" style={{ width: 22, height: 22, borderRadius: 4, background: "rgba(255,255,255,0.18)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: 12 }}>S</div>
         <div style={{ display: "flex", alignItems: "center", gap: 2, marginRight: 4, paddingRight: 8, borderRight: "1px solid rgba(255,255,255,0.25)" }}>
-          <button type="button" title="Save (Ctrl+S)" onClick={() => void onSaveWorkbook(false)} disabled={busy || appMode !== "workbook"} style={{ background: "transparent", color: "#fff", border: "none", borderRadius: 3, padding: "4px 6px", fontSize: 12, cursor: "pointer", opacity: appMode === "workbook" ? 1 : 0.5 }}>💾</button>
-          <button type="button" title="Undo (Ctrl+Z)" onClick={handleUndo} disabled={history.length === 0} style={{ background: "transparent", color: "#fff", border: "none", borderRadius: 3, padding: "4px 6px", fontSize: 12, cursor: "pointer", opacity: history.length === 0 ? 0.5 : 1 }}>↶</button>
-          <button type="button" title="Redo (Ctrl+Y)" onClick={handleRedo} disabled={future.length === 0} style={{ background: "transparent", color: "#fff", border: "none", borderRadius: 3, padding: "4px 6px", fontSize: 12, cursor: "pointer", opacity: future.length === 0 ? 0.5 : 1 }}>↷</button>
+          <button type="button" aria-label="Save (Ctrl+S)" title="Save (Ctrl+S)" onClick={() => void onSaveWorkbook(false)} disabled={busy || appMode !== "workbook"} style={{ background: "transparent", color: "#fff", border: "none", borderRadius: 3, padding: "4px 6px", fontSize: 12, cursor: "pointer", opacity: appMode === "workbook" ? 1 : 0.5, display: "inline-flex", alignItems: "center" }}><Icon name="save" size={15} /></button>
+          <button type="button" aria-label="Undo (Ctrl+Z)" title="Undo (Ctrl+Z)" onClick={handleUndo} disabled={history.length === 0} style={{ background: "transparent", color: "#fff", border: "none", borderRadius: 3, padding: "4px 6px", fontSize: 12, cursor: "pointer", opacity: history.length === 0 ? 0.5 : 1, display: "inline-flex", alignItems: "center" }}><Icon name="undo" size={15} /></button>
+          <button type="button" aria-label="Redo (Ctrl+Y)" title="Redo (Ctrl+Y)" onClick={handleRedo} disabled={future.length === 0} style={{ background: "transparent", color: "#fff", border: "none", borderRadius: 3, padding: "4px 6px", fontSize: 12, cursor: "pointer", opacity: future.length === 0 ? 0.5 : 1, display: "inline-flex", alignItems: "center" }}><Icon name="redo" size={15} /></button>
         </div>
         <strong className="app-brand" style={{ fontWeight: 600, letterSpacing: 0.2, whiteSpace: "nowrap" }}>Sheet Desktop</strong>
         <span className="app-brand-sep" style={{ opacity: 0.35 }}>|</span>
@@ -7222,10 +7928,11 @@ export default function App() {
           <span style={{ opacity: 0.8, marginLeft: 6 }}>{appMode === "workbook" ? "Workbook" : datasetInfo?.rowCount != null ? `${datasetInfo.rowCount.toLocaleString()} rows` : "Dataset"}</span>
         </span>
         <div className="app-topbar-actions" style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
-          <button type="button" onClick={() => void onPickAndOpen()} disabled={busy} style={{ background: "rgba(255,255,255,0.12)", color: "#fff", border: "1px solid rgba(255,255,255,0.28)", borderRadius: 2, padding: "4px 10px", fontSize: 12, cursor: "pointer" }}>Open</button>
-          <button type="button" onClick={() => void onExport()} disabled={busy} style={{ background: "rgba(255,255,255,0.12)", color: "#fff", border: "1px solid rgba(255,255,255,0.28)", borderRadius: 2, padding: "4px 10px", fontSize: 12, cursor: "pointer" }}>Export</button>
-          <button type="button" onClick={() => setCopilotOpen((v) => !v)} style={{ background: copilotOpen ? "#ffffff" : "rgba(0,0,0,0.12)", color: copilotOpen ? t.accent : "#fff", border: "1px solid rgba(255,255,255,0.35)", borderRadius: 2, padding: "4px 12px", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
-            {copilotOpen ? "Hide Copilot" : "Copilot"}
+          <button type="button" onClick={() => void onPickAndOpen()} disabled={busy} style={{ background: "rgba(255,255,255,0.12)", color: "#fff", border: "1px solid rgba(255,255,255,0.28)", borderRadius: 2, padding: "4px 10px", fontSize: 12, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}><Icon name="folder-open" size={14} /><span>Open</span></button>
+          <button type="button" onClick={() => void onExport()} disabled={busy} style={{ background: "rgba(255,255,255,0.12)", color: "#fff", border: "1px solid rgba(255,255,255,0.28)", borderRadius: 2, padding: "4px 10px", fontSize: 12, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}><Icon name="export" size={14} /><span>Export</span></button>
+          <button type="button" onClick={() => setCopilotOpen((v) => !v)} style={{ background: copilotOpen ? "#ffffff" : "rgba(0,0,0,0.12)", color: copilotOpen ? t.accent : "#fff", border: "1px solid rgba(255,255,255,0.35)", borderRadius: 2, padding: "4px 12px", fontSize: 12, fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Icon name={copilotOpen ? "close" : "sparkles"} size={14} />
+            <span>{copilotOpen ? "Hide Copilot" : "Copilot"}</span>
           </button>
         </div>
       </div>
@@ -7252,87 +7959,416 @@ export default function App() {
         </div>
       )}
 
-      {activeTab === "File" && (
-        <div className="file-backstage" style={{ position: "absolute", inset: "40px 0 0 0", zIndex: 50, display: "flex", background: "#f3f2f1" }}>
-          <div className="file-nav" style={{ width: 220, background: t.accentDark, color: "#fff", display: "flex", flexDirection: "column", padding: "12px 0" }}>
-            <button type="button" onClick={() => setActiveTab("Home")} style={{ background: "transparent", color: "#fff", border: "none", textAlign: "left", padding: "10px 20px", fontSize: 13, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}><Icon name="arrow-left" size={15} /><span>Back</span></button>
-            <div style={{ height: 1, background: "rgba(255,255,255,0.2)", margin: "8px 0" }} />
-            {([
-              { label: "New", icon: "file-plus", action: () => { void onNewWorkbook(); setActiveTab("Home"); } },
-              { label: "Open Spreadsheet", icon: "folder-open", action: () => { void onOpenSpreadsheet(); setActiveTab("Home"); } },
-              { label: "Open / Browse Data", icon: "database", action: () => { void onPickAndOpen(); setActiveTab("Home"); } },
-              { label: "Save", icon: "save", action: () => { void onSaveWorkbook(false); } },
-              { label: "Save As", icon: "save-as", action: () => { void onSaveWorkbook(true); } },
-              { label: "Export Query Result", icon: "export", action: () => { void onExport(); } },
-            ] as Array<{ label: string; icon: IconName; action: () => void }>).map((item) => (
-              <button key={item.label} type="button" onClick={item.action} disabled={busy || (item.label === "Save" && appMode !== "workbook")} style={{ background: "transparent", color: "#fff", border: "none", textAlign: "left", padding: "10px 20px", fontSize: 13, cursor: "pointer", opacity: (item.label === "Save" && appMode !== "workbook") ? 0.5 : 1, display: "flex", alignItems: "center", gap: 9 }}>
-                <Icon name={item.icon} size={15} />
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </div>
-          <div className="file-content" style={{ flex: 1, padding: 32, overflow: "auto" }}>
-            <h2 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: "#333" }}>File</h2>
-            <p style={{ color: "#666", marginTop: 8, marginBottom: 24 }}>Open, save, and export workbooks and datasets.</p>
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(280px, 520px)", gap: 18 }}>
-              <div style={{ background: "#fff", border: `1px solid ${BORDER}`, padding: 16, borderRadius: 4 }}>
-                <div style={{ fontWeight: 600, marginBottom: 10, color: "#333" }}>Open by path</div>
-                <input type="text" value={filePath} onChange={(e) => setFilePath(e.target.value)} style={{ width: "100%", boxSizing: "border-box", padding: "8px 10px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 3, marginBottom: 10 }} placeholder="/path/to/file.csv / .xlsx / .xlsm / .parquet" />
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" style={{ ...ribbonBtnStyle, background: t.accent, color: "#fff", borderColor: t.accent }} onClick={() => { void onOpenExistingPath(); setActiveTab("Home"); }} disabled={busy}><Icon name="folder-open" size={14} /><span>Open Path</span></button>
-                  <button type="button" style={ribbonBtnStyle} onClick={() => { void onPickAndOpen(); setActiveTab("Home"); }} disabled={busy}><Icon name="search" size={14} /><span>Browse...</span></button>
-                </div>
-                <div style={{ marginTop: 10, fontSize: 12, color: "#666" }}>Workbook mode: CSV/XLSX/XLSM. Dataset/SQL mode: Parquet/Arrow/JSON/CSV.</div>
-              </div>
-              <div style={{ background: "#fff", border: `1px solid ${BORDER}`, padding: 16, borderRadius: 4 }}>
-                <div style={{ fontWeight: 600, marginBottom: 8, color: "#333" }}>Current</div>
-                <div style={{ fontSize: 12, color: "#444", lineHeight: 1.8 }}>
-                  <div><strong>Mode:</strong> {appMode}</div>
-                  <div><strong>File:</strong> {appMode === "workbook" ? (workbookPath || "Untitled workbook") : (filePath || "none")}</div>
-                  <div><strong>Status:</strong> {workbookDirty ? "Unsaved changes" : "Saved / no local workbook changes"}</div>
-                </div>
-              </div>
-              <div style={{ background: "#fff", border: `1px solid ${BORDER}`, padding: 16, borderRadius: 4 }}>
-                <div style={{ fontWeight: 600, marginBottom: 8, color: "#333" }}>Recent</div>
-                {recentFiles.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "#666" }}>No recent files yet.</div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {recentFiles.slice(0, 8).map((p) => (
-                      <button key={p} type="button" onClick={() => {
-                        if (!confirmDiscardChanges()) return;
-                        const lower = p.toLowerCase();
-                        setFilePath(p);
-                        setActiveTab("Home");
-                        void (async () => {
-                          setBusy(true); setGridLoading(true);
-                          try {
-                            if (lower.endsWith('.csv') || lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls') || lower.endsWith('.ods')) await openSpreadsheetPath(p);
-                            else await applyOpenedDataset(p);
-                          } catch (err) { setError(String(err)); setStatus('Failed to open file'); }
-                          finally { setBusy(false); setGridLoading(false); }
-                        })();
-                      }} style={{ textAlign: "left", background: "transparent", border: "none", padding: 0, color: t.accentText, fontSize: 12, cursor: "pointer", textDecoration: "underline", wordBreak: "break-all", display: "flex", alignItems: "center", gap: 6 }}>
-                        <Icon name="clock" size={13} />
-                        <span>{p}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
+      {activeTab === "File" && (() => {
+        const navPrimary: Array<{ id: typeof fileSection | "save" | "save-as" | "pdf" | "print" | "close"; label: string; icon: IconName; disabled?: boolean; indent?: boolean; onClick: () => void }> = [
+          { id: "home", label: "Home", icon: "home", onClick: () => setFileSection("home") },
+          { id: "new", label: "New", icon: "file-plus", onClick: () => setFileSection("new") },
+          { id: "open", label: "Open", icon: "folder-open", onClick: () => setFileSection("open") },
+          { id: "info", label: "Info", icon: "info", onClick: () => { setFileSection("info"); void refreshCurrentFileInfo(); } },
+          { id: "save", label: "Save", icon: "save", disabled: appMode !== "workbook", onClick: () => { void onSaveWorkbook(false); } },
+          { id: "save-as", label: "Save As", icon: "save-as", onClick: () => { void onSaveWorkbook(true); } },
+          { id: "pdf", label: "Save as PDF", icon: "pdf", indent: true, onClick: () => { void onExportPdf(); } },
+          { id: "print", label: "Print", icon: "print", onClick: () => { setActiveTab("Home"); setPrintPreviewOpen(true); } },
+          { id: "share", label: "Share", icon: "share", onClick: () => setFileSection("share") },
+          { id: "export", label: "Export", icon: "export", onClick: () => setFileSection("export") },
+          { id: "close", label: "Close", icon: "close", onClick: () => { if (confirmDiscardChanges()) { void onNewWorkbook(); setActiveTab("Home"); } } },
+        ];
+        const listSource = fileListTab === "favorites"
+          ? filterFavoriteFiles(recentFiles, fileSearchQuery)
+          : fileListTab === "shared"
+            ? []
+            : filterRecentFiles(recentFiles, fileSearchQuery);
+        const renderThumb = (id: string, accentColor: string, title: string, desc: string, onClick: () => void) => (
+          <button
+            key={id}
+            type="button"
+            className="file-template-card"
+            onClick={onClick}
+            title={desc}
+          >
+            <div className="file-template-thumb" style={{ borderTopColor: accentColor }}>
+              <div className="file-template-thumb-head" style={{ background: accentColor }} />
+              <div className="file-template-thumb-grid">
+                <span /><span /><span />
+                <span /><span /><span />
+                <span /><span /><span />
               </div>
             </div>
+            <span className="file-template-label">{title}</span>
+          </button>
+        );
+        const templateAccent = (idx: number) => ["#107c41", "#185abd", "#3b5b6e", "#038387", "#ca5010", "#8764b8", "#c50f1f"][idx % 7];
+        const parentFolder = (fullPath: string) => {
+          const parts = fullPath.split(/[/\\]/);
+          if (parts.length <= 1) return "Local file";
+          return parts.slice(0, -1).slice(-2).join(" › ");
+        };
+        const totalFormulas = sheets.reduce((sum, sh) => sum + Object.keys(sh.formulas || {}).length, 0);
+        const totalNotes = sheets.reduce((sum, sh) => sum + Object.keys(sh.notes || {}).length, 0);
+        const totalCharts = sheets.reduce((sum, sh) => sum + (sh.charts?.length || 0), 0);
+        return (
+          <div className="file-backstage" style={{ position: "absolute", inset: "40px 0 0 0", zIndex: 50, display: "flex", background: "#f5f5f5" }}>
+            <div className="file-nav" style={{ width: 204, background: "#f3f2f1", borderRight: `1px solid ${BORDER}`, color: "#201f1e", display: "flex", flexDirection: "column", padding: "12px 0", flexShrink: 0 }}>
+              <button type="button" className="file-nav-back" aria-label="Back" title="Back to workbook" onClick={() => setActiveTab("Home")}>
+                <Icon name="arrow-left" size={16} />
+              </button>
+              <div className="file-nav-list">
+                {navPrimary.map((item) => {
+                  const isActive = item.id === fileSection;
+                  return (
+                    <div key={item.id}>
+                      {item.id === "info" && <div className="file-nav-sep" />}
+                      <button
+                        type="button"
+                        disabled={busy || item.disabled}
+                        className={`file-nav-item${isActive ? " is-active" : ""}${item.indent ? " is-indented" : ""}`}
+                        style={isActive ? { color: t.accentText, borderLeftColor: t.accent } : undefined}
+                        onClick={item.onClick}
+                      >
+                        <Icon name={item.icon} size={item.indent ? 14 : 16} />
+                        <span>{item.label}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="file-nav-bottom">
+                <div className="file-nav-sep" />
+                <button
+                  type="button"
+                  className={`file-nav-item${fileSection === "account" ? " is-active" : ""}`}
+                  style={fileSection === "account" ? { color: t.accentText, borderLeftColor: t.accent } : undefined}
+                  onClick={() => setFileSection("account")}
+                >
+                  <Icon name="account" size={16} />
+                  <span>Account</span>
+                </button>
+                <button
+                  type="button"
+                  className={`file-nav-item${fileSection === "options" ? " is-active" : ""}`}
+                  style={fileSection === "options" ? { color: t.accentText, borderLeftColor: t.accent } : undefined}
+                  onClick={() => setFileSection("options")}
+                >
+                  <Icon name="options" size={16} />
+                  <span>Options</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="file-content" style={{ flex: 1, padding: "24px 36px", overflow: "auto", background: "#ffffff" }}>
+              {fileSection === "home" && (
+                <div className="file-home-view">
+                  <div className="file-home-header">
+                    <h2 className="file-greeting">{greetingForDate(new Date(), userProfile.displayName)}</h2>
+                    <button
+                      type="button"
+                      className="file-avatar-btn"
+                      title={userProfile.displayName ? `Account: ${userProfile.displayName}` : "Set local display name"}
+                      style={{ background: t.accent }}
+                      onClick={() => setFileSection("account")}
+                    >
+                      {profileInitials(userProfile.displayName)}
+                    </button>
+                  </div>
+
+                  <div className="file-section-bar">
+                    <span className="file-section-title">New</span>
+                    <button type="button" className="file-link-btn" style={{ color: t.accentText }} onClick={() => setFileSection("new")}>
+                      More templates →
+                    </button>
+                  </div>
+                  <div className="file-template-strip">
+                    {renderThumb("blank", t.accent, "Blank workbook", "Create a new empty workbook", () => { void onNewWorkbook(); setActiveTab("Home"); })}
+                    {LOCAL_TEMPLATES.filter((tpl) => tpl.id !== "blank").slice(0, 7).map((tpl, idx) =>
+                      renderThumb(tpl.id, templateAccent(idx), tpl.name, tpl.description, () => applyLocalTemplate(tpl.id)),
+                    )}
+                  </div>
+
+                  <div className="file-list-toolbar">
+                    <div className="file-pill-tabs" role="tablist">
+                      <button type="button" role="tab" aria-selected={fileListTab === "recent"} className={`file-pill-tab${fileListTab === "recent" ? " is-active" : ""}`} style={fileListTab === "recent" ? { background: t.accent, borderColor: t.accent, color: "#fff" } : undefined} onClick={() => setFileListTab("recent")}>Recent</button>
+                      <button type="button" role="tab" aria-selected={fileListTab === "favorites"} className={`file-pill-tab${fileListTab === "favorites" ? " is-active" : ""}`} style={fileListTab === "favorites" ? { background: t.accent, borderColor: t.accent, color: "#fff" } : undefined} onClick={() => setFileListTab("favorites")}>Favorites</button>
+                      <button type="button" role="tab" aria-selected={fileListTab === "shared"} className={`file-pill-tab${fileListTab === "shared" ? " is-active" : ""}`} style={fileListTab === "shared" ? { background: t.accent, borderColor: t.accent, color: "#fff" } : undefined} onClick={() => setFileListTab("shared")}>Shared with Me</button>
+                    </div>
+                    <div className="file-search-box">
+                      <Icon name="search" size={14} style={{ color: "#605e5c" }} />
+                      <input type="text" value={fileSearchQuery} onChange={(e) => setFileSearchQuery(e.target.value)} placeholder="Search for a file" aria-label="Search for a file" />
+                    </div>
+                  </div>
+
+                  <div className="file-list-table">
+                    <div className="file-list-head">
+                      <span>Name</span>
+                      <span>Date modified</span>
+                    </div>
+                    {fileListTab === "shared" ? (
+                      <div className="file-list-empty">Sheet Desktop is local-first — cloud shared files (OneDrive / SharePoint) are not connected.</div>
+                    ) : listSource.length === 0 ? (
+                      <div className="file-list-empty">{fileListTab === "favorites" ? "No favorite files yet. Click the star next to any recent file to pin it here." : "No matching recent files."}</div>
+                    ) : (
+                      listSource.map((entry) => (
+                        <div key={entry.path} className="file-list-row">
+                          <button type="button" className="file-list-main" onClick={() => openRecentEntry(entry)} title={entry.path}>
+                            <span className="file-row-icon" style={{ background: entry.kind === "dataset" ? "#e8f1fb" : t.accentSoft, color: entry.kind === "dataset" ? "#185abd" : t.accentText }}>
+                              <Icon name={entry.kind === "dataset" ? "database" : "table"} size={15} />
+                            </span>
+                            <span className="file-row-meta">
+                              <span className="file-row-name">{fileNameFromPath(entry.path)}</span>
+                              <span className="file-row-path">{parentFolder(entry.path)}</span>
+                            </span>
+                          </button>
+                          <div className="file-list-right">
+                            <button
+                              type="button"
+                              className={`file-star-btn${entry.favorite ? " is-fav" : ""}`}
+                              title={entry.favorite ? "Remove from Favorites" : "Add to Favorites"}
+                              aria-label={entry.favorite ? "Remove from Favorites" : "Add to Favorites"}
+                              onClick={() => updateRecentFiles(toggleFavoriteRecentFile(recentFiles, entry.path))}
+                            >
+                              <Icon name="star" size={14} filled={!!entry.favorite} />
+                            </button>
+                            <button
+                              type="button"
+                              className="file-star-btn"
+                              title="Remove from Recent"
+                              aria-label="Remove from Recent"
+                              onClick={() => updateRecentFiles(removeRecentFile(recentFiles, entry.path))}
+                            >
+                              <Icon name="close" size={12} />
+                            </button>
+                            <span className="file-row-date">{formatRecentFileOpened(entry)}</span>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="file-home-footer">
+                    <button type="button" className="file-link-btn" style={{ color: t.accentText, textDecoration: "underline" }} onClick={() => void checkAndRecoverDraft(true)}>
+                      <Icon name="recover" size={14} />
+                      <span>Recover unsaved workbooks</span>
+                    </button>
+                    <button type="button" className="file-link-btn" style={{ color: t.accentText }} onClick={() => setFileSection("open")}>
+                      More workbooks →
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "new" && (
+                <div className="file-subview">
+                  <h2>New</h2>
+                  <p className="file-subview-desc">Start from a blank workbook or choose a local template.</p>
+                  <div className="file-template-grid">
+                    {renderThumb("blank-full", t.accent, "Blank workbook", "Create a new empty workbook", () => { void onNewWorkbook(); setActiveTab("Home"); })}
+                    {LOCAL_TEMPLATES.filter((tpl) => tpl.id !== "blank").map((tpl, idx) =>
+                      renderThumb(`grid-${tpl.id}`, templateAccent(idx), tpl.name, tpl.description, () => applyLocalTemplate(tpl.id)),
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "open" && (
+                <div className="file-subview">
+                  <h2>Open</h2>
+                  <p className="file-subview-desc">Open a workbook (CSV, XLSX, XLSM, XLS, ODS) or SQL dataset (Parquet, Arrow, JSON, CSV).</p>
+                  <div className="file-card" style={{ maxWidth: 640 }}>
+                    <div className="file-card-title">Open by path</div>
+                    <input type="text" value={filePath} onChange={(e) => setFilePath(e.target.value)} className="file-text-input" placeholder="/path/to/file.xlsx / .xlsm / .csv / .parquet" />
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button type="button" style={{ ...ribbonBtnStyle, background: t.accent, color: "#fff", borderColor: t.accent }} onClick={() => { void onOpenExistingPath(); setActiveTab("Home"); }} disabled={busy}><Icon name="folder-open" size={14} /><span>Open Path</span></button>
+                      <button type="button" style={ribbonBtnStyle} onClick={() => { void onPickAndOpen(); setActiveTab("Home"); }} disabled={busy}><Icon name="search" size={14} /><span>Browse Computer…</span></button>
+                      <button type="button" style={ribbonBtnStyle} onClick={() => { void onOpenSpreadsheet(); setActiveTab("Home"); }} disabled={busy}><Icon name="table" size={14} /><span>Open Spreadsheet…</span></button>
+                    </div>
+                  </div>
+                  <div className="file-card" style={{ maxWidth: 760 }}>
+                    <div className="file-card-title">Recent &amp; Favorites</div>
+                    {recentFiles.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "#666" }}>No recent files yet.</div>
+                    ) : recentFiles.map((entry) => (
+                      <div key={entry.path} className="file-list-row">
+                        <button type="button" className="file-list-main" onClick={() => openRecentEntry(entry)}>
+                          <span className="file-row-icon" style={{ background: entry.kind === "dataset" ? "#e8f1fb" : t.accentSoft, color: entry.kind === "dataset" ? "#185abd" : t.accentText }}>
+                            <Icon name={entry.kind === "dataset" ? "database" : "table"} size={14} />
+                          </span>
+                          <span className="file-row-meta">
+                            <span className="file-row-name">{fileNameFromPath(entry.path)}</span>
+                            <span className="file-row-path">{entry.path}</span>
+                          </span>
+                        </button>
+                        <div className="file-list-right">
+                          <button type="button" className={`file-star-btn${entry.favorite ? " is-fav" : ""}`} onClick={() => updateRecentFiles(toggleFavoriteRecentFile(recentFiles, entry.path))}>
+                            <Icon name="star" size={14} filled={!!entry.favorite} />
+                          </button>
+                          <span className="file-row-date">{formatRecentFileOpened(entry)}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "info" && (
+                <div className="file-subview">
+                  <h2>Info</h2>
+                  <p className="file-subview-desc">Workbook properties, protection, sensitivity label, and crash recovery.</p>
+                  <div className="file-info-grid">
+                    <div className="file-card">
+                      <div className="file-card-title">Properties</div>
+                      <div className="file-kv-list">
+                        <div><span>Mode</span><strong>{appMode === "workbook" ? "Workbook" : "SQL Dataset"}</strong></div>
+                        <div><span>File</span><strong style={{ wordBreak: "break-all" }}>{(appMode === "workbook" ? workbookPath : filePath) || "Untitled (unsaved)"}</strong></div>
+                        <div><span>Status</span><strong>{workbookDirty ? "Unsaved changes" : "Saved"}</strong></div>
+                        <div><span>Size</span><strong>{formatFileSize(currentFileMeta?.sizeBytes)}</strong></div>
+                        <div><span>Modified</span><strong>{formatFullTimestamp(currentFileMeta?.modifiedMs)}</strong></div>
+                        <div><span>Sheets</span><strong>{sheets.length}</strong></div>
+                        <div><span>Formulas</span><strong>{totalFormulas}</strong></div>
+                        <div><span>Named Ranges</span><strong>{namedRanges.length}</strong></div>
+                        <div><span>Notes / Charts</span><strong>{totalNotes} / {totalCharts}</strong></div>
+                      </div>
+                      <button type="button" style={{ ...ribbonBtnStyle, marginTop: 10 }} onClick={() => void refreshCurrentFileInfo()}>
+                        <Icon name="refresh" size={13} /><span>Refresh File Info</span>
+                      </button>
+                    </div>
+                    <div className="file-card">
+                      <div className="file-card-title">Protect &amp; Sensitivity</div>
+                      <button type="button" style={ribbonBtnStyle} onClick={toggleSheetProtection}>
+                        <Icon name={activeSheet.protected ? "unlock" : "lock"} size={14} />
+                        <span>{activeSheet.protected ? "Unprotect Active Sheet" : "Protect Active Sheet"}</span>
+                      </button>
+                      <label className="sheet-dialog-field" style={{ marginTop: 12 }}>
+                        <span>Sensitivity label (local)</span>
+                        <select
+                          value={sensitivityState.level}
+                          onChange={(e) => {
+                            const next: SensitivityState = { ...sensitivityState, level: e.target.value as SensitivityState["level"] };
+                            setSensitivityState(next);
+                            try { localStorage.setItem(SENSITIVITY_STORAGE_KEY, serializeSensitivity(next)); } catch {}
+                            setStatus(`Sensitivity label set to ${next.level}`);
+                          }}
+                        >
+                          {SENSITIVITY_LEVELS.map((lvl) => <option key={lvl} value={lvl}>{lvl}</option>)}
+                        </select>
+                      </label>
+                      <div className="file-card-title" style={{ marginTop: 16 }}>Version Recovery</div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button type="button" style={ribbonBtnStyle} onClick={() => void saveRecoveryDraftNow()}><Icon name="save" size={13} /><span>Save Draft</span></button>
+                        <button type="button" style={ribbonBtnStyle} onClick={() => void checkAndRecoverDraft(true)}><Icon name="recover" size={13} /><span>Recover Draft</span></button>
+                        <button type="button" style={ribbonBtnStyle} onClick={() => void clearRecoveryDraftNow()}><Icon name="delete" size={13} /><span>Clear Draft</span></button>
+                      </div>
+                      {recoveryInfo && (
+                        <div style={{ fontSize: 11, color: "#605e5c", marginTop: 6 }}>
+                          Last draft: {formatRecoveryTime(recoveryInfo.savedAt)} · {recoveryInfo.sheetCount} sheet(s)
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "share" && (
+                <div className="file-subview">
+                  <h2>Share</h2>
+                  <p className="file-subview-desc">Sheet Desktop is local-first. Share files via your local filesystem or exported copies.</p>
+                  <div className="file-card" style={{ maxWidth: 520, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <button type="button" style={ribbonBtnStyle} onClick={() => {
+                      const target = (appMode === "workbook" ? workbookPath : filePath) || "";
+                      if (!target) { setStatus("Save the workbook first to copy its file path"); return; }
+                      void navigator.clipboard?.writeText(target);
+                      setStatus("Copied file path to clipboard");
+                    }}><Icon name="copy" size={14} /><span>Copy Local File Path</span></button>
+                    <button type="button" style={ribbonBtnStyle} onClick={() => void onExportPdf()}><Icon name="pdf" size={14} /><span>Create Shareable PDF Copy</span></button>
+                    <button type="button" style={ribbonBtnStyle} onClick={() => void onSaveWorkbook(true)}><Icon name="save-as" size={14} /><span>Save a Separate Copy (Save As…)</span></button>
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "export" && (
+                <div className="file-subview">
+                  <h2>Export</h2>
+                  <p className="file-subview-desc">Export your workbook or query results to portable formats.</p>
+                  <div className="file-card" style={{ maxWidth: 520, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <button type="button" style={{ ...ribbonBtnStyle, background: t.accent, color: "#fff", borderColor: t.accent }} onClick={() => void onExportPdf()}><Icon name="pdf" size={14} /><span>Export Active Sheet as PDF…</span></button>
+                    <button type="button" style={ribbonBtnStyle} onClick={() => void onSaveWorkbook(true)}><Icon name="save-as" size={14} /><span>Save Workbook as XLSX / CSV…</span></button>
+                    <button type="button" style={ribbonBtnStyle} onClick={() => void onExport()}><Icon name="database-export" size={14} /><span>Export SQL Query Result…</span></button>
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "account" && (
+                <div className="file-subview">
+                  <h2>Account</h2>
+                  <p className="file-subview-desc">Local profile only — no cloud account or sign-in required.</p>
+                  <div className="file-card" style={{ maxWidth: 460 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 14 }}>
+                      <div className="file-avatar-lg" style={{ background: t.accent }}>{profileInitials(userProfile.displayName)}</div>
+                      <div>
+                        <div style={{ fontSize: 16, fontWeight: 600 }}>{userProfile.displayName || "Local User"}</div>
+                        <div style={{ fontSize: 12, color: "#605e5c" }}>{greetingForDate(new Date(), userProfile.displayName)}</div>
+                      </div>
+                    </div>
+                    <label className="sheet-dialog-field">
+                      <span>Display name</span>
+                      <input
+                        type="text"
+                        value={userProfile.displayName}
+                        onChange={(e) => {
+                          const next = { displayName: e.target.value };
+                          setUserProfile(next);
+                          saveProfile(next);
+                        }}
+                        placeholder="Enter your name"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {fileSection === "options" && (
+                <div className="file-subview">
+                  <h2>Options</h2>
+                  <p className="file-subview-desc">Preferences are saved locally on this device.</p>
+                  <div className="file-card" style={{ maxWidth: 560, display: "flex", flexDirection: "column", gap: 12 }}>
+                    <label className="sheet-dialog-field">
+                      <span>Color Theme</span>
+                      <select value={themeName} onChange={(e) => { const next = e.target.value as ThemeName; setThemeName(next); persistAppSettingPatch({ themeName: next }); }}>
+                        {(Object.keys(THEMES) as ThemeName[]).map((name) => <option key={name} value={name}>{THEMES[name].name}</option>)}
+                      </select>
+                    </label>
+                    <label className="sheet-dialog-field">
+                      <span>Default Zoom ({zoom}%)</span>
+                      <input type="range" min={50} max={200} step={10} value={zoom} onChange={(e) => { const next = Number(e.target.value); setZoom(next); persistAppSettingPatch({ zoom: next }); }} />
+                    </label>
+                    <label className="sheet-dialog-field">
+                      <span>Default Save Format</span>
+                      <select value={defaultSaveFormat} onChange={(e) => { const next = e.target.value as DefaultSaveFormat; setDefaultSaveFormat(next); persistAppSettingPatch({ defaultSaveFormat: next }); }}>
+                        <option value="xlsx">Excel Workbook (.xlsx)</option>
+                        <option value="csv">CSV (.csv)</option>
+                      </select>
+                    </label>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><input type="checkbox" checked={showGridlines} onChange={(e) => { setShowGridlines(e.target.checked); persistAppSettingPatch({ showGridlines: e.target.checked }); }} />Show gridlines</label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><input type="checkbox" checked={showLetters} onChange={(e) => { setShowLetters(e.target.checked); persistAppSettingPatch({ showLetters: e.target.checked }); }} />Show row and column headings</label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><input type="checkbox" checked={bandedRows} onChange={(e) => { setBandedRows(e.target.checked); persistAppSettingPatch({ bandedRows: e.target.checked }); }} />Show banded rows</label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><input type="checkbox" checked={showFormulas} onChange={(e) => { setShowFormulas(e.target.checked); persistAppSettingPatch({ showFormulas: e.target.checked }); }} />Show formulas in cells</label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><input type="checkbox" checked={autoSaveEnabled} onChange={(e) => { setAutoSaveEnabled(e.target.checked); try { localStorage.setItem(AUTOSAVE_STORAGE_KEY, serializeAutoSave(e.target.checked)); } catch {} setStatus(`AutoSave preference: ${e.target.checked ? "On" : "Off"}`); }} />AutoSave preference (local flag)</label>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <div className={`ribbon-panel ribbon-tab-${activeTab.toLowerCase().replace(/\s+/g, "-")}`} style={{ display: activeTab === "File" ? "none" : "flex", ...ribbonVars }}>
 
         {activeTab === "Home" && (
           <>
             <RibbonGroup label="Clipboard" className="home-clipboard">
-              <div className="ribbon-pair">
+              <div className="ribbon-pair" style={{ position: "relative" }}>
                 <button type="button" className="ribbon-btn ribbon-label-visible" title="Paste (Ctrl+V)" onClick={() => void pasteActiveCell()}><Icon name="paste" size={19} /><span className="ribbon-btn-label">Paste</span></button>
-                <button type="button" className="ribbon-btn" title="Paste options" aria-label="Paste options" onClick={() => void pasteActiveCell()}><Icon name="chevron-down" size={10} /></button>
+                <button type="button" className="ribbon-btn" title="Paste Special options" aria-label="Paste options" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "paste" ? null : "paste")); }}><Icon name="chevron-down" size={10} /></button>
               </div>
               <button type="button" className="ribbon-btn" title="Cut (Ctrl+X)" onClick={() => void copyActiveCell(true)}><Icon name="cut" size={15} /><span className="ribbon-btn-label">Cut</span></button>
               <button type="button" className="ribbon-btn" title="Copy (Ctrl+C)" onClick={() => void copyActiveCell()}><Icon name="copy" size={15} /><span className="ribbon-btn-label">Copy</span></button>
@@ -7366,7 +8402,8 @@ export default function App() {
                 <button type="button" className={`ribbon-btn${activeCellStyle.bold ? " is-active" : ""}`} aria-label="Bold" title="Bold (Ctrl+B)" onClick={() => updateActiveCellStyle({ bold: !activeCellStyle.bold })}><strong>B</strong></button>
                 <button type="button" className={`ribbon-btn${activeCellStyle.italic ? " is-active" : ""}`} aria-label="Italic" title="Italic (Ctrl+I)" onClick={() => updateActiveCellStyle({ italic: !activeCellStyle.italic })}><em>I</em></button>
                 <button type="button" className={`ribbon-btn${activeCellStyle.underline ? " is-active" : ""}`} aria-label="Underline" title="Underline (Ctrl+U)" onClick={() => updateActiveCellStyle({ underline: !activeCellStyle.underline })}><u>U</u></button>
-                <button type="button" className={`ribbon-btn${activeCellStyle.border ? " is-active" : ""}`} aria-label="Borders" title="Borders" onClick={() => updateActiveCellStyle({ border: !activeCellStyle.border })}><Icon name="borders" size={15} /><span className="ribbon-btn-label">Borders</span></button>
+                <button type="button" className={`ribbon-btn${activeCellStyle.strikethrough ? " is-active" : ""}`} aria-label="Strikethrough" title="Strikethrough" onClick={() => updateActiveCellStyle({ strikethrough: !activeCellStyle.strikethrough })}><Icon name="strikethrough" size={14} /><span className="ribbon-btn-label">Strikethrough</span></button>
+                <button type="button" className={`ribbon-btn${activeCellStyle.border || activeCellStyle.borderTop || activeCellStyle.borderBottom || activeCellStyle.borderLeft || activeCellStyle.borderRight ? " is-active" : ""}`} aria-label="Borders" title="Border options" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "borders" ? null : "borders")); }}><Icon name="borders" size={15} /><Icon name="chevron-down" size={8} /></button>
                 <label title="Fill Color" aria-label="Fill Color">
                   <Icon name="fill" size={15} />
                   <input type="color" aria-label="Fill color" value={activeCellStyle.bg || "#fff59d"} onChange={(e) => updateActiveCellStyle({ bg: e.target.value })} />
@@ -7380,9 +8417,14 @@ export default function App() {
               </div>
             </RibbonGroup>
             <RibbonGroup label="Alignment" className="home-alignment">
+              <button type="button" className={`ribbon-btn${activeCellStyle.valign === "top" ? " is-active" : ""}`} title="Top Align" onClick={() => updateActiveCellStyle({ valign: "top" })}><Icon name="align-top" size={15} /><span className="ribbon-btn-label">Top</span></button>
+              <button type="button" className={`ribbon-btn${activeCellStyle.valign === "middle" ? " is-active" : ""}`} title="Middle Align" onClick={() => updateActiveCellStyle({ valign: "middle" })}><Icon name="align-middle" size={15} /><span className="ribbon-btn-label">Middle</span></button>
+              <button type="button" className={`ribbon-btn${activeCellStyle.valign === "bottom" ? " is-active" : ""}`} title="Bottom Align" onClick={() => updateActiveCellStyle({ valign: "bottom" })}><Icon name="align-bottom" size={15} /><span className="ribbon-btn-label">Bottom</span></button>
               <button type="button" className={`ribbon-btn${activeCellStyle.align === "left" ? " is-active" : ""}`} title="Align Left" onClick={() => updateActiveCellStyle({ align: "left" })}><Icon name="align-left" size={15} /><span className="ribbon-btn-label">Left</span></button>
               <button type="button" className={`ribbon-btn${activeCellStyle.align === "center" ? " is-active" : ""}`} title="Align Center" onClick={() => updateActiveCellStyle({ align: "center" })}><Icon name="align-center" size={15} /><span className="ribbon-btn-label">Center</span></button>
               <button type="button" className={`ribbon-btn${activeCellStyle.align === "right" ? " is-active" : ""}`} title="Align Right" onClick={() => updateActiveCellStyle({ align: "right" })}><Icon name="align-right" size={15} /><span className="ribbon-btn-label">Right</span></button>
+              <button type="button" className="ribbon-btn" title="Decrease Indent" onClick={() => updateActiveCellStyle({ indent: Math.max(0, (activeCellStyle.indent || 0) - 1) })}><Icon name="indent-decrease" size={15} /><span className="ribbon-btn-label">Outdent</span></button>
+              <button type="button" className="ribbon-btn" title="Increase Indent" onClick={() => updateActiveCellStyle({ indent: Math.min(10, (activeCellStyle.indent || 0) + 1) })}><Icon name="indent-increase" size={15} /><span className="ribbon-btn-label">Indent</span></button>
               <button type="button" className={`ribbon-btn${activeCellStyle.wrap ? " is-active" : ""}`} title="Wrap Text" onClick={() => updateActiveCellStyle({ wrap: !activeCellStyle.wrap })}><Icon name="wrap-text" size={15} /><span className="ribbon-btn-label">Wrap</span></button>
               <button type="button" className="ribbon-btn" title="Merge &amp; Center" onClick={() => mergeSelection(true, false)}><Icon name="merge" size={15} /><span className="ribbon-btn-label">Merge &amp; Center</span></button>
               <button type="button" className="ribbon-btn" title="Merge Across" onClick={() => mergeSelection(false, true)}><Icon name="merge-across" size={15} /><span className="ribbon-btn-label">Merge Across</span></button>
@@ -7426,31 +8468,40 @@ export default function App() {
                   <input className="home-cf-threshold" type="number" aria-label="Conditional format threshold" value={cfThreshold} onChange={(e) => setCfThreshold(Number(e.target.value) || 0)} />
                 </label>
                 <button type="button" className="ribbon-btn ribbon-label-visible" title="Conditional formatting manager" onClick={() => setShowCfManager(true)}><Icon name="conditional" size={15} /><span className="ribbon-btn-label">CF Manager</span></button>
-                <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear all conditional formatting rules" onClick={clearConditionalFormatRules}><Icon name="clear-format" size={15} /><span className="ribbon-btn-label">Clear Rules</span></button>
+                <button type="button" className="ribbon-btn ribbon-label-visible" title="Apply Excel cell style presets" onClick={() => setShowCellStylesGallery(true)}><Icon name="cell-styles" size={15} /><span className="ribbon-btn-label">Cell Styles…</span></button>
               </div>
               <div className="home-styles-side">
-                <button type="button" className="ribbon-btn" title="Add Rule" onClick={addConditionalFormatRule}><Icon name="insert" size={15} /><span className="ribbon-btn-label">Add Rule</span></button>
-                <button type="button" className="ribbon-btn" title="Format Cells (Ctrl+1)" onClick={openFormatCells}><Icon name="format-cells" size={15} /><span className="ribbon-btn-label">Format Cells…</span></button>
-                <button type="button" className="ribbon-btn" title="Clear Format" onClick={() => { pushHistory(); const k = `${activeCellPos.row}_${activeCellPos.col}`; const n = { ...activeSheet.styles }; delete n[k]; updateActiveSheet({ styles: n }); }}><Icon name="clear-format" size={15} /><span className="ribbon-btn-label">Clear Format</span></button>
+                <button type="button" className="ribbon-btn" title="Add Rule" aria-label="Add Rule" onClick={addConditionalFormatRule}><Icon name="rule-add" size={15} /><span className="ribbon-btn-label">Add Rule</span></button>
+                <button type="button" className="ribbon-btn" title="Clear CF Rules" aria-label="Clear CF Rules" onClick={clearConditionalFormatRules}><Icon name="clear-rules" size={15} /><span className="ribbon-btn-label">Clear Rules</span></button>
+                <button type="button" className="ribbon-btn" title="Clear Format" aria-label="Clear Format" onClick={clearSelectionFormats}><Icon name="clear-format" size={15} /><span className="ribbon-btn-label">Clear Format</span></button>
               </div>
             </RibbonGroup>
             <RibbonGroup label="Cells" className="home-cells">
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Insert row above active cell" onClick={() => insertRow(activeCellPos.row)}><Icon name="insert" size={15} /><span className="ribbon-btn-label">Insert</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Delete active row" onClick={() => deleteRow(activeCellPos.row)}><Icon name="delete" size={15} /><span className="ribbon-btn-label">Delete</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Format Cells (Ctrl+1)" onClick={openFormatCells}><Icon name="format-cells" size={15} /><span className="ribbon-btn-label">Format Cells…</span></button>
+              <div className="ribbon-pair">
+                <button type="button" className="ribbon-btn ribbon-label-visible" title="Insert row above active cell" onClick={() => insertRow(activeCellPos.row)}><Icon name="row-insert" size={15} /><span className="ribbon-btn-label">Insert Row</span></button>
+                <button type="button" className="ribbon-btn" title="Insert Column Left" aria-label="Insert Column" onClick={() => insertColumn(activeCellPos.col)}><Icon name="col-insert" size={14} /></button>
+              </div>
+              <div className="ribbon-pair">
+                <button type="button" className="ribbon-btn ribbon-label-visible" title="Delete active row" onClick={() => deleteRow(activeCellPos.row)}><Icon name="row-delete" size={15} /><span className="ribbon-btn-label">Delete Row</span></button>
+                <button type="button" className="ribbon-btn" title="Delete Column" aria-label="Delete Column" onClick={() => deleteColumn(activeCellPos.col)}><Icon name="col-delete" size={14} /></button>
+              </div>
+              <div className="ribbon-pair">
+                <button type="button" className="ribbon-btn ribbon-label-visible" title="Format Cells (Ctrl+1)" onClick={openFormatCells}><Icon name="format-cells" size={15} /><span className="ribbon-btn-label">Format Cells…</span></button>
+                <button type="button" className="ribbon-btn" title="Hide / Unhide Rows &amp; Columns" aria-label="Hide or Unhide" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "cells" ? null : "cells")); }}><Icon name="chevron-down" size={9} /></button>
+              </div>
             </RibbonGroup>
             <RibbonGroup label="Editing" className="home-editing">
               <div className="ribbon-pair">
-                <button type="button" className="ribbon-btn ribbon-label-visible" title="AutoSum (Alt+&#61;)" onClick={autoSum}><Icon name="sum" size={15} /><span className="ribbon-btn-label">AutoSum</span></button>
-                <button type="button" className="ribbon-btn" title="AutoSum options" aria-label="AutoSum options" onClick={autoSum}><Icon name="chevron-down" size={9} /></button>
+                <button type="button" className="ribbon-btn ribbon-label-visible" title="AutoSum (Alt+&#61;)" onClick={() => autoSum("SUM")}><Icon name="sum" size={15} /><span className="ribbon-btn-label">AutoSum</span></button>
+                <button type="button" className="ribbon-btn" title="AutoSum functions" aria-label="AutoSum options" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "autosum" ? null : "autosum")); }}><Icon name="chevron-down" size={9} /></button>
               </div>
               <div className="ribbon-pair">
                 <button type="button" className={`ribbon-btn ribbon-label-visible${showFindReplace ? " is-active" : ""}`} title="Find &amp; Select" onClick={() => setShowFindReplace((v) => !v)}><Icon name="find" size={15} /><span className="ribbon-btn-label">Find &amp; Select</span></button>
-                <button type="button" className="ribbon-btn" title="Find options" aria-label="Find options" onClick={() => setShowFindReplace(true)}><Icon name="chevron-down" size={9} /></button>
+                <button type="button" className="ribbon-btn" title="Fill options" aria-label="Fill options" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "fill" ? null : "fill")); }}><Icon name="fill-down" size={12} /></button>
               </div>
               <div className="ribbon-pair">
                 <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear contents of active cell" onClick={() => clearActiveCell()}><Icon name="clear" size={15} /><span className="ribbon-btn-label">Clear</span></button>
-                <button type="button" className="ribbon-btn" title="Clear all" aria-label="Clear all" onClick={() => clearActiveCellAll()}><Icon name="chevron-down" size={9} /></button>
+                <button type="button" className="ribbon-btn" title="Clear options" aria-label="Clear options" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "clear" ? null : "clear")); }}><Icon name="chevron-down" size={9} /></button>
               </div>
               <button type="button" className="ribbon-btn" title="Undo (Ctrl+Z)" aria-label="Undo" onClick={handleUndo} disabled={history.length === 0}><Icon name="undo" size={15} /><span className="ribbon-btn-label">Undo</span></button>
               <button type="button" className="ribbon-btn" title="Redo (Ctrl+Y)" aria-label="Redo" onClick={handleRedo} disabled={future.length === 0}><Icon name="redo" size={15} /><span className="ribbon-btn-label">Redo</span></button>
@@ -7494,7 +8545,7 @@ export default function App() {
                 ["pie", "Pie", "chart-pie"],
                 ["map", "Map", "chart-map"],
               ] as Array<[string, string, IconName]>).map(([ct, label, icon]) => (
-                <button key={ct} type="button" className={`ribbon-btn ribbon-label-visible${showChartInsertDialog && chartInsertType === ct ? " is-active" : ""}`} title={`Insert ${label} chart`} onClick={() => openChartInsertDialog(ct)}><Icon name={icon} size={15} /><span className="ribbon-btn-label">{label}</span></button>
+                <button key={ct} type="button" className={`ribbon-btn${showChartInsertDialog && chartInsertType === ct ? " is-active" : ""}`} aria-label={`Insert ${label} chart`} title={`Insert ${label} chart`} onClick={() => openChartInsertDialog(ct)}><Icon name={icon} size={15} /></button>
               ))}
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Insert a PivotChart from a PivotTable" onClick={openPivotChartDialog}><Icon name="pivot-chart" size={15} /><span className="ribbon-btn-label">PivotChart</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Insert a sparkline (line, column, win/loss)" onClick={openSparklineDialog}><Icon name="sparklines" size={15} /><span className="ribbon-btn-label">Sparklines</span></button>
@@ -7512,7 +8563,7 @@ export default function App() {
             </RibbonGroup>
             <RibbonGroup label="Comments" className="insert-comments">
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Add or edit a note on the active cell" onClick={editCellNote}><Icon name="comment" size={15} /><span className="ribbon-btn-label">Add Note</span></button>
-              <button type="button" className={`ribbon-btn ribbon-label-visible${showCommentsPane ? " is-active" : ""}`} title="Show or hide notes on this sheet" onClick={() => setShowCommentsPane((v) => !v)}><Icon name="comment" size={15} /><span className="ribbon-btn-label">Comments Pane</span></button>
+              <button type="button" className={`ribbon-btn ribbon-label-visible${showCommentsPane ? " is-active" : ""}`} title="Show or hide notes on this sheet" onClick={() => setShowCommentsPane((v) => !v)}><Icon name="comments-list" size={15} /><span className="ribbon-btn-label">Comments Pane</span></button>
             </RibbonGroup>
             <RibbonGroup label="Text" className="insert-text">
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Insert a text box" onClick={() => { setTextBoxDraft({ text: "", style: {} }); setShowTextBoxDialog(true); }}><Icon name="text-box" size={15} /><span className="ribbon-btn-label">Text Box</span></button>
@@ -7556,9 +8607,9 @@ export default function App() {
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Ink help" onClick={() => setShowInkHelp(true)}><Icon name="draw-ink-help" size={15} /><span className="ribbon-btn-label">Ink Help</span></button>
             </RibbonGroup>
             <RibbonGroup label="Format" className="draw-format">
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Apply all borders to the selection" onClick={() => updateActiveCellStyle({ border: true })}><Icon name="borders" size={15} /><span className="ribbon-btn-label">All Borders</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Apply outside borders to the selection" onClick={() => updateActiveCellStyle({ border: true })}><Icon name="borders" size={15} /><span className="ribbon-btn-label">Outside Borders</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Remove borders from the selection" onClick={() => updateActiveCellStyle({ border: false })}><Icon name="clear-format" size={15} /><span className="ribbon-btn-label">No Border</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Apply all borders to the selection" onClick={() => applyBorderPreset("all")}><Icon name="borders" size={15} /><span className="ribbon-btn-label">All Borders</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Apply outside borders to the selection" onClick={() => applyBorderPreset("outside")}><Icon name="border-outside" size={15} /><span className="ribbon-btn-label">Outside Borders</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Remove borders from the selection" onClick={() => applyBorderPreset("none")}><Icon name="border-none" size={15} /><span className="ribbon-btn-label">No Border</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Open the full Format Cells dialog" onClick={openFormatCells}><Icon name="format-cells" size={15} /><span className="ribbon-btn-label">Cell Formatting</span></button>
             </RibbonGroup>
             <RibbonGroup label="Convert" className="draw-convert">
@@ -7620,7 +8671,7 @@ export default function App() {
               <label className="ribbon-check pl-field" title="Repeat header row on each printed page"><Icon name="duplicate" size={15} /><input type="checkbox" checked={pageSetup.repeatHeaderRow} onChange={(e) => updatePageSetup({ repeatHeaderRow: e.target.checked })} /><span className="pl-field-text">Repeat Header Row</span></label>
             </RibbonGroup>
             <RibbonGroup label="Print" className="pl-print">
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Open print preview" onClick={() => setPrintPreviewOpen(true)}><Icon name="print" size={15} /><span className="ribbon-btn-label">Print Preview</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Open print preview" onClick={() => setPrintPreviewOpen(true)}><Icon name="preview" size={15} /><span className="ribbon-btn-label">Print Preview</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Print..." onClick={() => setPrintPreviewOpen(true)}><Icon name="print" size={15} /><span className="ribbon-btn-label">Print...</span></button>
             </RibbonGroup>
           </>
@@ -7628,6 +8679,9 @@ export default function App() {
 
         {activeTab === "Formulas" && (
           <>
+            <RibbonGroup label="Insert" className="formulas-insert">
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Browse and insert any Excel function" onClick={() => setShowFunctionPicker(true)}><Icon name="fx-picker" size={16} /><span className="ribbon-btn-label">Insert Function</span></button>
+            </RibbonGroup>
             <RibbonGroup label="Function Library" className="formulas-functions">
               {["SUM", "AVG", "MEDIAN", "MIN", "MAX", "COUNT"].map((fn) => (
                 <button key={fn} type="button" className="ribbon-btn ribbon-label-visible" title={`Insert ${fn} formula`} onClick={() => {
@@ -7650,8 +8704,11 @@ export default function App() {
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Define a named range" onClick={defineNamedRange}><Icon name="name-tag" size={15} /><span className="ribbon-btn-label">Define Name</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Manage named ranges" onClick={() => setShowNameManager(true)}><Icon name="name-manager" size={15} /><span className="ribbon-btn-label">Name Manager</span></button>
             </RibbonGroup>
-            <RibbonGroup label="Formula" className="formulas-help">
-              <span className="ribbon-hint" title="Use fx for formulas (e.g. =SUM(A:A)), cross-sheet references (=Sheet2!A1), and named ranges."><Icon name="function" size={15} /><span className="ribbon-hint-text">Use <code>fx</code> for formulas (e.g. <code>=SUM(A:A)</code>), cross-sheet refs (<code>=Sheet2!A1</code>), and named ranges.</span></span>
+            <RibbonGroup label="Formula Auditing" className="formulas-audit">
+              <button type="button" className={`ribbon-btn ribbon-label-visible${showFormulas ? " is-active" : ""}`} title="Show or hide formulas in cells (Ctrl+`)" onClick={() => setShowFormulas((v) => { const next = !v; setStatus(next ? "Showing formulas in cells" : "Showing calculated values"); return next; })}><Icon name="show-formulas" size={15} /><span className="ribbon-btn-label">Show Formulas</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Scan sheet for formula errors" onClick={runErrorCheck}><Icon name="error-check" size={15} /><span className="ribbon-btn-label">Error Checking</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Recalculate all workbook formulas" onClick={recalculateWorkbookNow}><Icon name="recalc" size={15} /><span className="ribbon-btn-label">Calculate Now</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="What-If Analysis: Goal Seek" onClick={() => { setGoalSeekSetRef(activeCellRef); setGoalSeekTarget("0"); setShowGoalSeekDialog(true); }}><Icon name="goal-seek" size={15} /><span className="ribbon-btn-label">Goal Seek…</span></button>
             </RibbonGroup>
           </>
         )}
@@ -7665,6 +8722,8 @@ export default function App() {
             <RibbonGroup label="Sort &amp; Filter" className="data-sort">
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Sort ascending by active column" onClick={() => sortWorkbookRows("ASC")} disabled={busy}><Icon name="sort-asc" size={15} /><span className="ribbon-btn-label">Sort A→Z</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Sort descending by active column" onClick={() => sortWorkbookRows("DESC")} disabled={busy}><Icon name="sort-desc" size={15} /><span className="ribbon-btn-label">Sort Z→A</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Multi-level custom sort" onClick={() => setShowMultiSortDialog(true)} disabled={busy}><Icon name="multi-sort" size={15} /><span className="ribbon-btn-label">Custom Sort…</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="What-If Analysis: Goal Seek" onClick={() => { setGoalSeekSetRef(activeCellRef); setGoalSeekTarget("0"); setShowGoalSeekDialog(true); }} disabled={busy}><Icon name="goal-seek" size={15} /><span className="ribbon-btn-label">Goal Seek…</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear current sort" onClick={() => { if (appMode === "workbook") setStatus("Workbook rows are sorted in place — use Undo to restore order"); else void runPage(0, limit, activeSheet.sql, null); }} disabled={busy || (appMode !== "workbook" && !activeSheet.sort)}><Icon name="clear" size={15} /><span className="ribbon-btn-label">Clear Sort</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear filters" onClick={() => { setQuickFilter(""); gridApiRef.current?.setFilterModel?.(null); }} disabled={busy}><Icon name="filter" size={15} /><span className="ribbon-btn-label">Clear Filters</span></button>
               <label className="ribbon-control data-filter-field" title="Quick filter"><Icon name="search" size={14} /><input className="data-filter-input" type="text" aria-label="Filter" value={quickFilter} onChange={(e) => setQuickFilter(e.target.value)} placeholder="Filter..." /></label>
@@ -7672,9 +8731,14 @@ export default function App() {
             <RibbonGroup label="Data Tools" className="data-tools">
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Remove duplicate rows" onClick={removeDuplicateRows} disabled={busy}><Icon name="duplicate" size={15} /><span className="ribbon-btn-label">Remove Duplicates</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Split text into columns" onClick={textToColumns} disabled={busy}><Icon name="text-columns" size={15} /><span className="ribbon-btn-label">Text to Columns</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Trim extra whitespace in selected cells" onClick={() => applyTextTransform("trim")} disabled={busy}><Icon name="trim" size={15} /><span className="ribbon-btn-label">Trim</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Change text case (UPPER / lower / Proper)" onClick={(e) => { e.stopPropagation(); setOpenRibbonMenu((m) => (m === "case" ? null : "case")); }} disabled={busy}><Icon name="case-change" size={15} /><span className="ribbon-btn-label">Case</span><Icon name="chevron-down" size={9} /></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Transpose selected rows and columns" onClick={transposeSelectionInPlace} disabled={busy}><Icon name="transpose" size={15} /><span className="ribbon-btn-label">Transpose</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Fill linear numeric or label series" onClick={fillSeriesLinear} disabled={busy}><Icon name="fill-series" size={15} /><span className="ribbon-btn-label">Series</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Fill down from the selection" onClick={fillDown} disabled={busy}><Icon name="fill-down" size={15} /><span className="ribbon-btn-label">Fill Down</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Fill right from the selection" onClick={fillRight} disabled={busy}><Icon name="fill-right" size={15} /><span className="ribbon-btn-label">Fill Right</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Data validation" onClick={setActiveCellValidation} disabled={busy}><Icon name="check-square" size={15} /><span className="ribbon-btn-label">Validation</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Insert today's date (Ctrl+;)" onClick={() => insertDateOrTime("date")} disabled={busy}><Icon name="calendar" size={15} /><span className="ribbon-btn-label">Today</span></button>
             </RibbonGroup>
             <RibbonGroup label="Queries" className="data-queries">
               {SQL_PRESETS.map((preset, idx) => (
@@ -7691,6 +8755,7 @@ export default function App() {
           <>
             <RibbonGroup label="Proofing" className="review-proofing">
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Count words and characters in edited cells" onClick={() => { const text = Object.values(activeSheet.edits).map(String).join(" "); const words = text.trim() ? text.trim().split(/\s+/).length : 0; setStatus(`Quick count (edited cells): ${words} word(s), ${text.length} chars`); }}><Icon name="word-count" size={15} /><span className="ribbon-btn-label">Word Count</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Check sheet for formula errors" onClick={runErrorCheck}><Icon name="error-check" size={15} /><span className="ribbon-btn-label">Error Check</span></button>
             </RibbonGroup>
             <RibbonGroup label="Comments" className="review-comments">
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Add or edit a note on the active cell" onClick={editCellNote}><Icon name="comment" size={15} /><span className="ribbon-btn-label">Add/Edit Note</span></button>
@@ -7698,7 +8763,9 @@ export default function App() {
                 const key = `${activeCellPos.row}_${activeCellPos.col}`;
                 const note = (activeSheet.notes || {})[key];
                 setStatus(note ? `Note (${activeCellRef}): ${note}` : `No note on ${activeCellRef}`);
-              }}><Icon name="search" size={15} /><span className="ribbon-btn-label">Show Note</span></button>
+              }}><Icon name="eye" size={15} /><span className="ribbon-btn-label">Show Note</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Delete note from active cell" onClick={deleteActiveCellNote}><Icon name="note-delete" size={15} /><span className="ribbon-btn-label">Delete Note</span></button>
+              <button type="button" className={`ribbon-btn ribbon-label-visible${showCommentsPane ? " is-active" : ""}`} title="Show or hide notes pane" onClick={() => setShowCommentsPane((v) => !v)}><Icon name="comments-list" size={15} /><span className="ribbon-btn-label">Comments Pane</span></button>
             </RibbonGroup>
             <RibbonGroup label="Protect" className="review-protect">
               <button type="button" className={`ribbon-btn ribbon-label-visible${activeSheet.protected ? " is-active" : ""}`} title={activeSheet.protected ? "Unprotect sheet" : "Protect sheet"} onClick={toggleSheetProtection}><Icon name={activeSheet.protected ? "unlock" : "lock"} size={15} /><span className="ribbon-btn-label">{activeSheet.protected ? "Unprotect Sheet" : "Protect Sheet"}</span></button>
@@ -7715,13 +8782,14 @@ export default function App() {
               <label className="ribbon-check" title="Show headings"><Icon name="headings" size={15} /><input type="checkbox" checked={showLetters} onChange={(e) => setShowLetters(e.target.checked)} /><span>Headings</span></label>
               <label className="ribbon-check" title="Show schema bar"><Icon name="database" size={15} /><input type="checkbox" checked={showSchemaBar} onChange={(e) => setShowSchemaBar(e.target.checked)} /><span>Schema Bar</span></label>
               <label className="ribbon-check" title="Show banded rows"><Icon name="banded-rows" size={15} /><input type="checkbox" checked={bandedRows} onChange={(e) => setBandedRows(e.target.checked)} /><span>Banded Rows</span></label>
+              <label className="ribbon-check" title="Show formulas in cells (Ctrl+`)"><Icon name="show-formulas" size={15} /><input type="checkbox" checked={showFormulas} onChange={(e) => setShowFormulas(e.target.checked)} /><span>Formulas</span></label>
               <label className="ribbon-check" title={activeSheetVisualCount > 0 ? "Show embedded charts and images from this sheet" : "This sheet has no embedded charts or images"} style={{ opacity: activeSheetVisualCount > 0 ? 1 : 0.5 }}><Icon name="image" size={15} /><input type="checkbox" checked={showEmbeddedVisuals && activeSheetVisualCount > 0} disabled={activeSheetVisualCount === 0} onChange={(e) => { setShowEmbeddedVisuals(e.target.checked); if (e.target.checked) setEmbeddedVisualsCollapsed(false); }} /><span>Charts &amp; Images{activeSheetVisualCount > 0 ? ` (${activeSheetVisualCount})` : ""}</span></label>
             </RibbonGroup>
             <RibbonGroup label="Freeze Panes" className="view-freeze">
-              <button type="button" className={`ribbon-btn ribbon-label-visible${freezeCols > 0 ? " is-active" : ""}`} title="Freeze first column" onClick={() => { setFreezePane(freezeCols > 0 ? 0 : 1); setStatus(freezeCols > 0 ? "Unfroze panes" : "Froze first column"); }}><Icon name="freeze" size={15} /><span className="ribbon-btn-label">Freeze First Column</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Freeze up to the active column" onClick={() => { setFreezePane(activeCellPos.col + 1); setStatus(`Froze first ${activeCellPos.col + 1} column(s)`); }}><Icon name="freeze" size={15} /><span className="ribbon-btn-label">Freeze to Column</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Freeze rows and columns above and left of active cell" onClick={() => { setFreezePane(activeCellPos.col, activeCellPos.row); setStatus(`Froze ${activeCellPos.row} row(s) and ${activeCellPos.col} column(s)`); }}><Icon name="freeze" size={15} /><span className="ribbon-btn-label">Freeze Panes</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Unfreeze panes" onClick={() => { setFreezePane(0, 0); setStatus("Unfroze panes"); }}><Icon name="unlock" size={15} /><span className="ribbon-btn-label">Unfreeze</span></button>
+              <button type="button" className={`ribbon-btn ribbon-label-visible${freezeRows === 1 && freezeCols === 0 ? " is-active" : ""}`} title="Freeze top row" onClick={() => { setFreezePane(0, freezeRows === 1 && freezeCols === 0 ? 0 : 1); setStatus(freezeRows === 1 && freezeCols === 0 ? "Unfroze top row" : "Froze top row"); }}><Icon name="freeze-row" size={15} /><span className="ribbon-btn-label">Freeze Top Row</span></button>
+              <button type="button" className={`ribbon-btn ribbon-label-visible${freezeCols === 1 && freezeRows === 0 ? " is-active" : ""}`} title="Freeze first column" onClick={() => { setFreezePane(freezeCols === 1 && freezeRows === 0 ? 0 : 1, 0); setStatus(freezeCols === 1 && freezeRows === 0 ? "Unfroze first column" : "Froze first column"); }}><Icon name="freeze-col" size={15} /><span className="ribbon-btn-label">Freeze First Column</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Freeze rows and columns above and left of active cell" onClick={() => { setFreezePane(activeCellPos.col, activeCellPos.row); setStatus(`Froze ${activeCellPos.row} row(s) and ${activeCellPos.col} column(s)`); }}><Icon name="freeze-panes" size={15} /><span className="ribbon-btn-label">Freeze Panes</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Unfreeze panes" onClick={() => { setFreezePane(0, 0); setStatus("Unfroze panes"); }}><Icon name="unfreeze" size={15} /><span className="ribbon-btn-label">Unfreeze</span></button>
             </RibbonGroup>
             <RibbonGroup label="Zoom" className="view-zoom">
               <button type="button" className="ribbon-btn" title="Zoom out" aria-label="Zoom out" onClick={() => setZoom((z) => Math.max(50, z - 10))}><Icon name="zoom-out" size={15} /><span className="ribbon-btn-label">Zoom Out</span></button>
@@ -7750,6 +8818,90 @@ export default function App() {
           </>
         )}
       </div>
+
+      {openRibbonMenu && (
+        <div
+          className="ribbon-menu-popover"
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: "fixed",
+            top: 162,
+            left: openRibbonMenu === "paste" ? 16 : openRibbonMenu === "borders" ? 210 : openRibbonMenu === "cells" ? 640 : openRibbonMenu === "case" ? 420 : 790,
+            zIndex: 220,
+            background: "#ffffff",
+            border: `1px solid ${BORDER_STRONG}`,
+            borderRadius: 6,
+            boxShadow: "0 10px 28px rgba(0,0,0,0.18)",
+            padding: 6,
+            minWidth: 190,
+            display: "flex",
+            flexDirection: "column",
+            gap: 2,
+          }}
+        >
+          {openRibbonMenu === "paste" && (
+            <>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); void pasteActiveCell(); }}><Icon name="paste" size={14} /><span>Paste (Ctrl+V)</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); void pasteValuesOnly(); }}><Icon name="paste-values" size={14} /><span>Paste Values Only</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); pasteFormatsOnly(); }}><Icon name="paste-formats" size={14} /><span>Paste Formatting Only</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); transposeSelectionInPlace(); }}><Icon name="transpose" size={14} /><span>Transpose Selection</span></button>
+            </>
+          )}
+          {openRibbonMenu === "borders" && (
+            <>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyBorderPreset("all"); }}><Icon name="borders" size={14} /><span>All Borders</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyBorderPreset("outside"); }}><Icon name="border-outside" size={14} /><span>Outside Borders</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyBorderPreset("top"); }}><Icon name="border-top" size={14} /><span>Top Border</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyBorderPreset("bottom"); }}><Icon name="border-bottom" size={14} /><span>Bottom Border</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyBorderPreset("top-bottom"); }}><Icon name="border-bottom" size={14} /><span>Top &amp; Bottom Borders</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyBorderPreset("none"); }}><Icon name="border-none" size={14} /><span>No Border</span></button>
+            </>
+          )}
+          {openRibbonMenu === "cells" && (
+            <>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); hideSelectedRows(); }}><Icon name="hide-row" size={14} /><span>Hide Row(s)</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); unhideRows(); }}><Icon name="row-insert" size={14} /><span>Unhide All Rows</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); hideSelectedCols(); }}><Icon name="hide-col" size={14} /><span>Hide Column(s)</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); unhideColumns(); }}><Icon name="col-insert" size={14} /><span>Unhide All Columns</span></button>
+            </>
+          )}
+          {openRibbonMenu === "autosum" && (
+            <>
+              {(["SUM", "AVERAGE", "COUNT", "MAX", "MIN"] as const).map((fnName) => (
+                <button key={fnName} type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); autoSum(fnName); }}>
+                  <Icon name={fnName === "SUM" ? "sum" : "function"} size={14} />
+                  <span>{fnName === "SUM" ? "Sum" : fnName === "AVERAGE" ? "Average" : fnName === "COUNT" ? "Count Numbers" : fnName === "MAX" ? "Max" : "Min"}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {openRibbonMenu === "fill" && (
+            <>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); fillDown(); }}><Icon name="fill-down" size={14} /><span>Fill Down (Ctrl+D)</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); fillRight(); }}><Icon name="fill-right" size={14} /><span>Fill Right (Ctrl+R)</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); fillUp(); }}><Icon name="fill-up" size={14} /><span>Fill Up</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); fillLeft(); }}><Icon name="fill-left" size={14} /><span>Fill Left</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); fillSeriesLinear(); }}><Icon name="fill-series" size={14} /><span>Fill Linear Series…</span></button>
+            </>
+          )}
+          {openRibbonMenu === "clear" && (
+            <>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); clearActiveCell(); }}><Icon name="clear" size={14} /><span>Clear Contents</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); clearSelectionFormats(); }}><Icon name="clear-format" size={14} /><span>Clear Formats</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); clearActiveCellAll(); }}><Icon name="delete" size={14} /><span>Clear All</span></button>
+            </>
+          )}
+          {openRibbonMenu === "case" && (
+            <>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyTextTransform("upper"); }}><Icon name="case-change" size={14} /><span>UPPERCASE</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyTextTransform("lower"); }}><Icon name="case-change" size={14} /><span>lowercase</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyTextTransform("proper"); }}><Icon name="case-change" size={14} /><span>Proper Case</span></button>
+              <button type="button" className="ribbon-menu-item" onClick={() => { setOpenRibbonMenu(null); applyTextTransform("trim"); }}><Icon name="trim" size={14} /><span>Trim Extra Spaces</span></button>
+            </>
+          )}
+        </div>
+      )}
 
 
       <input
@@ -8962,8 +10114,8 @@ export default function App() {
       )}
 
       <div className="statusbar" style={{ minHeight: 28, backgroundColor: "#ffffff", borderTop: `1px solid ${BORDER_STRONG}`, display: "flex", alignItems: "center", padding: "0 8px", gap: 2, flexShrink: 0 }}>
-        <button type="button" className="sheet-tabs-nav" title="Scroll sheet tabs left" onClick={() => scrollSheetTabs(-160)} disabled={!sheetTabScroll.left}>◀</button>
-        <button type="button" className="sheet-tabs-nav" title="Scroll sheet tabs right" onClick={() => scrollSheetTabs(160)} disabled={!sheetTabScroll.right}>▶</button>
+        <button type="button" className="sheet-tabs-nav" aria-label="Scroll sheet tabs left" title="Scroll sheet tabs left" onClick={() => scrollSheetTabs(-160)} disabled={!sheetTabScroll.left}><Icon name="chevron-left" size={14} /></button>
+        <button type="button" className="sheet-tabs-nav" aria-label="Scroll sheet tabs right" title="Scroll sheet tabs right" onClick={() => scrollSheetTabs(160)} disabled={!sheetTabScroll.right}><Icon name="chevron-right" size={14} /></button>
         <div ref={sheetTabsRef} className="sheet-tabs-list" onScroll={updateSheetTabScroll} style={{ display: "flex", alignItems: "center", gap: 2, paddingRight: 4, borderRight: `1px solid ${BORDER}`, marginRight: 4, height: 28, minWidth: 0, overflowX: "auto", overflowY: "hidden" }}>
           {sheets.map((s, idx) => (
             <button
@@ -9011,11 +10163,17 @@ export default function App() {
                 setWorkbookDirty(true);
                 setStatus(`Renamed sheet "${oldName}" to "${next}"`);
               }}
-              title="Double-click to rename"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setSheetTabMenu({ x: e.clientX, y: Math.max(8, e.clientY - 210), idx });
+              }}
+              title="Double-click to rename · Right-click for tab color & options"
               data-sheet-tab-index={idx}
-              style={{ height: 24, padding: "0 10px", borderLeft: "1px solid " + (activeSheetIdx === idx ? BORDER_STRONG : "transparent"), borderRight: "1px solid " + (activeSheetIdx === idx ? BORDER_STRONG : "transparent"), borderTop: "none", borderBottom: activeSheetIdx === idx ? "2px solid " + t.accent : "2px solid transparent", background: activeSheetIdx === idx ? "#ffffff" : "#f8f8f8", fontWeight: activeSheetIdx === idx ? 600 : 400, color: activeSheetIdx === idx ? t.accent : "#444", cursor: "pointer", fontSize: 11, borderRadius: 0 }}
+              style={{ height: 24, padding: "0 10px", borderLeft: "1px solid " + (activeSheetIdx === idx ? BORDER_STRONG : "transparent"), borderRight: "1px solid " + (activeSheetIdx === idx ? BORDER_STRONG : "transparent"), borderTop: s.tabColor ? `2px solid ${s.tabColor}` : "none", borderBottom: activeSheetIdx === idx ? `2px solid ${s.tabColor || t.accent}` : s.tabColor ? `2px solid ${s.tabColor}66` : "2px solid transparent", background: activeSheetIdx === idx ? "#ffffff" : s.tabColor ? `${s.tabColor}18` : "#f8f8f8", fontWeight: activeSheetIdx === idx ? 600 : 400, color: activeSheetIdx === idx ? (s.tabColor || t.accent) : "#444", cursor: "pointer", fontSize: 11, borderRadius: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
             >
-              {s.name}{s.protected ? " 🔒" : ""}
+              <span>{s.name}</span>
+              {s.protected && <Icon name="lock" size={11} />}
             </button>
           ))}
         </div>
@@ -9023,10 +10181,11 @@ export default function App() {
             type="button"
             className="sheet-tab-action"
             onClick={() => addNewSheet()}
-            style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 15, padding: "0 6px", color: "#666", lineHeight: 1 }}
+            aria-label="New sheet"
+            style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 15, padding: "0 6px", color: "#666", lineHeight: 1, display: "inline-flex", alignItems: "center" }}
             title="New sheet"
           >
-            +
+            <Icon name="plus" size={14} />
           </button>
           <button
             type="button"
@@ -9046,10 +10205,11 @@ export default function App() {
               activeSheetIdxRef.current = nextIdx;
               setWorkbookDirty(true);
             }}
-            style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, padding: "0 6px", color: "#666" }}
+            aria-label="Duplicate sheet"
+            style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, padding: "0 6px", color: "#666", display: "inline-flex", alignItems: "center" }}
             title="Duplicate sheet"
           >
-            Dup
+            <Icon name="duplicate" size={14} />
           </button>
           <button
             type="button"
@@ -9066,10 +10226,11 @@ export default function App() {
               setWorkbookDirty(true);
             }}
             disabled={sheets.length <= 1}
-            style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, padding: "0 6px", color: "#666", opacity: sheets.length <= 1 ? 0.5 : 1 }}
+            aria-label="Delete sheet"
+            style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, padding: "0 6px", color: "#666", opacity: sheets.length <= 1 ? 0.5 : 1, display: "inline-flex", alignItems: "center" }}
             title="Delete sheet"
           >
-            Del
+            <Icon name="delete" size={14} />
           </button>
 
         {appMode === "dataset" && (
@@ -9081,12 +10242,20 @@ export default function App() {
             {elapsedMs !== null && <span style={{ fontSize: 11, color: "#666", marginLeft: 8 }}>{elapsedMs.toFixed(2)} ms</span>}
           </>
         )}
-        {(rangeStats || activeColStats) && (
-          <span className="status-stats" style={{ fontSize: 11, color: "#444", marginLeft: 10, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {selectionRange ? `Range ${colIndexToLetter(selectionRange.c1)}${selectionRange.r1 + 1}:${colIndexToLetter(selectionRange.c2)}${selectionRange.r2 + 1} · ` : ""}
-            Avg: {(rangeStats || activeColStats)!.avg.toLocaleString(undefined, { maximumFractionDigits: 2 })} &nbsp; Count: {(rangeStats || activeColStats)!.count} &nbsp; Sum: {(rangeStats || activeColStats)!.sum.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-          </span>
-        )}
+        {(rangeStats || activeColStats) && (() => {
+          const st = (rangeStats || activeColStats)!;
+          return (
+            <span className="status-stats" style={{ fontSize: 11, color: "#444", marginLeft: 10, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Icon name="stats" size={12} style={{ opacity: 0.7 }} />
+              {selectionRange ? <span>{colIndexToLetter(selectionRange.c1)}{selectionRange.r1 + 1}:{colIndexToLetter(selectionRange.c2)}{selectionRange.r2 + 1}</span> : null}
+              <span>Avg: {st.avg.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+              <span>Count: {st.count}</span>
+              <span>Min: {st.min.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+              <span>Max: {st.max.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+              <span>Sum: {st.sum.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+            </span>
+          );
+        })()}
         <span className="status-message" title={status} style={{ marginLeft: "auto", fontSize: 11, color: "#fff", background: t.statusBg, padding: "4px 10px", alignSelf: "stretch", display: "inline-flex", alignItems: "center", fontWeight: 500, minWidth: 120, maxWidth: "46vw", overflow: "hidden", whiteSpace: "nowrap", flexShrink: 0 }}>
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{status}</span>
         </span>
@@ -9236,6 +10405,7 @@ export default function App() {
                       <button type="button" onClick={() => setFormatDraft((d) => ({ ...d, bold: !d.bold }))} style={{ ...(formatDraft.bold ? activeBtnStyle : ribbonBtnStyle), minWidth: 36 }}><strong>B</strong></button>
                       <button type="button" onClick={() => setFormatDraft((d) => ({ ...d, italic: !d.italic }))} style={{ ...(formatDraft.italic ? activeBtnStyle : ribbonBtnStyle), minWidth: 36 }}><em>I</em></button>
                       <button type="button" onClick={() => setFormatDraft((d) => ({ ...d, underline: !d.underline }))} style={{ ...(formatDraft.underline ? activeBtnStyle : ribbonBtnStyle), minWidth: 36 }}><u>U</u></button>
+                      <button type="button" onClick={() => setFormatDraft((d) => ({ ...d, strikethrough: !d.strikethrough }))} style={{ ...(formatDraft.strikethrough ? activeBtnStyle : ribbonBtnStyle), minWidth: 36 }}><span style={{ textDecoration: "line-through" }}>S</span></button>
                     </div>
                     <label style={{ fontSize: 12, color: "#323130", display: "flex", alignItems: "center", gap: 8 }}>
                       Text color
@@ -9258,6 +10428,22 @@ export default function App() {
                         ))}
                       </div>
                     </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, color: "#323130", marginBottom: 5 }}>Vertical alignment</div>
+                      <div style={{ display: "flex", gap: 5 }}>
+                        {([
+                          ["top", "Top"],
+                          ["middle", "Middle"],
+                          ["bottom", "Bottom"],
+                        ] as Array<[NonNullable<CellStyleMeta["valign"]>, string]>).map(([va, label]) => (
+                          <button key={va} type="button" onClick={() => setFormatDraft((d) => ({ ...d, valign: va }))} style={{ ...(formatDraft.valign === va ? activeBtnStyle : ribbonBtnStyle), flex: 1 }}>{label}</button>
+                        ))}
+                      </div>
+                    </div>
+                    <label style={{ fontSize: 12, color: "#323130", display: "flex", alignItems: "center", gap: 8 }}>
+                      Indent level
+                      <input type="number" min={0} max={10} value={formatDraft.indent ?? 0} onChange={(e) => setFormatDraft((d) => ({ ...d, indent: Math.max(0, Math.min(10, Number(e.target.value) || 0)) }))} style={{ width: 64, padding: "4px 6px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 3 }} />
+                    </label>
                     <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <input type="checkbox" checked={!!formatDraft.wrap} onChange={(e) => setFormatDraft((d) => ({ ...d, wrap: e.target.checked }))} />
                       Wrap text
@@ -9289,9 +10475,27 @@ export default function App() {
                       <input type="checkbox" checked={!!formatDraft.border} onChange={(e) => setFormatDraft((d) => ({ ...d, border: e.target.checked }))} />
                       Outline border around selected cell(s)
                     </label>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6 }}>
+                      <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <input type="checkbox" checked={!!formatDraft.borderTop} onChange={(e) => setFormatDraft((d) => ({ ...d, borderTop: e.target.checked }))} />
+                        Top border
+                      </label>
+                      <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <input type="checkbox" checked={!!formatDraft.borderBottom} onChange={(e) => setFormatDraft((d) => ({ ...d, borderBottom: e.target.checked }))} />
+                        Bottom border
+                      </label>
+                      <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <input type="checkbox" checked={!!formatDraft.borderLeft} onChange={(e) => setFormatDraft((d) => ({ ...d, borderLeft: e.target.checked }))} />
+                        Left border
+                      </label>
+                      <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <input type="checkbox" checked={!!formatDraft.borderRight} onChange={(e) => setFormatDraft((d) => ({ ...d, borderRight: e.target.checked }))} />
+                        Right border
+                      </label>
+                    </div>
                     <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" style={ribbonBtnStyle} onClick={() => setFormatDraft((d) => ({ ...d, border: true }))}>Add Border</button>
-                      <button type="button" style={ribbonBtnStyle} onClick={() => setFormatDraft((d) => ({ ...d, border: false }))}>No Border</button>
+                      <button type="button" style={ribbonBtnStyle} onClick={() => setFormatDraft((d) => ({ ...d, border: true, borderTop: undefined, borderRight: undefined, borderBottom: undefined, borderLeft: undefined }))}>All Borders</button>
+                      <button type="button" style={ribbonBtnStyle} onClick={() => setFormatDraft((d) => ({ ...d, border: false, borderTop: false, borderRight: false, borderBottom: false, borderLeft: false }))}>No Border</button>
                     </div>
                   </div>
                 )}
@@ -9329,6 +10533,327 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {showCellStylesGallery && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 206, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowCellStylesGallery(false)}>
+          <div className="sheet-dialog" style={{ width: "min(620px, 94vw)", maxHeight: "86vh", overflow: "auto" }} role="dialog" aria-modal="true" aria-label="Cell Styles" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Cell Styles</div>
+                <div className="sheet-dialog-subtitle">Apply a preset style to {selectionRange ? refFromRect(selectionRange) : activeCellRef}</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close Cell Styles" onClick={() => setShowCellStylesGallery(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(135px, 1fr))", gap: 8 }}>
+                {CELL_STYLE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={preset.description}
+                    onClick={() => applyCellStylePresetById(preset.id)}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 4,
+                      cursor: "pointer",
+                      textAlign: "left",
+                      background: preset.style.bg || "#ffffff",
+                      color: preset.style.color || "#201f1e",
+                      fontWeight: preset.style.bold ? 700 : 400,
+                      fontStyle: preset.style.italic ? "italic" : "normal",
+                      textDecoration: preset.style.underline ? "underline" : "none",
+                      borderTop: preset.style.borderTop || preset.style.border ? "1.5px solid #444" : `1px solid ${BORDER_STRONG}`,
+                      borderBottom: preset.style.borderBottom || preset.style.border ? "1.5px solid #444" : `1px solid ${BORDER_STRONG}`,
+                      borderLeft: preset.style.borderLeft || preset.style.border ? "1.5px solid #444" : `1px solid ${BORDER_STRONG}`,
+                      borderRight: preset.style.borderRight || preset.style.border ? "1.5px solid #444" : `1px solid ${BORDER_STRONG}`,
+                      fontSize: Math.min(15, preset.style.fontSize || 12),
+                    }}
+                  >
+                    <div>{preset.label}</div>
+                    <div style={{ fontSize: 10, opacity: 0.72, fontWeight: 400, marginTop: 2 }}>{preset.category}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowCellStylesGallery(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showFunctionPicker && (() => {
+        const categories = ["All", ...Array.from(new Set(FORMULA_FUNCTIONS.map((f) => f.category)))];
+        const q = fnPickerSearch.trim().toLowerCase();
+        const filtered = FORMULA_FUNCTIONS.filter((f) => {
+          if (fnPickerCategory !== "All" && f.category !== fnPickerCategory) return false;
+          if (!q) return true;
+          return f.name.toLowerCase().includes(q) || f.description.toLowerCase().includes(q) || f.signature.toLowerCase().includes(q);
+        });
+        return (
+          <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 207, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowFunctionPicker(false)}>
+            <div className="sheet-dialog" style={{ width: "min(680px, 95vw)", maxHeight: "86vh", display: "flex", flexDirection: "column", overflow: "hidden" }} role="dialog" aria-modal="true" aria-label="Insert Function" onClick={(e) => e.stopPropagation()}>
+              <div className="sheet-dialog-header">
+                <div>
+                  <div className="sheet-dialog-title">Insert Function (fx)</div>
+                  <div className="sheet-dialog-subtitle">{FORMULA_FUNCTIONS.length} Excel-compatible functions available</div>
+                </div>
+                <button type="button" className="sheet-dialog-close" aria-label="Close Insert Function" onClick={() => setShowFunctionPicker(false)}><Icon name="close" size={13} /></button>
+              </div>
+              <div className="sheet-dialog-body" style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={fnPickerSearch}
+                    onChange={(e) => setFnPickerSearch(e.target.value)}
+                    placeholder="Search function name or description (e.g. XLOOKUP, PMT, SUMIFS)..."
+                    style={{ flex: 1, minWidth: 220, padding: "6px 8px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 4 }}
+                  />
+                  <select
+                    aria-label="Function category"
+                    value={fnPickerCategory}
+                    onChange={(e) => setFnPickerCategory(e.target.value)}
+                    style={{ padding: "6px 8px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 4, background: "#fff" }}
+                  >
+                    {categories.map((cat) => <option key={cat} value={cat}>{cat}</option>)}
+                  </select>
+                </div>
+                <div style={{ flex: 1, minHeight: 200, maxHeight: 360, overflowY: "auto", border: `1px solid ${BORDER}`, borderRadius: 4 }}>
+                  {filtered.length === 0 ? (
+                    <div style={{ padding: 16, fontSize: 12, color: "#666" }}>No matching functions found.</div>
+                  ) : filtered.map((fn) => (
+                    <button
+                      key={fn.name}
+                      type="button"
+                      onClick={() => {
+                        const snippet = `=${fn.name}(`;
+                        setCellInput(snippet);
+                        setShowFunctionPicker(false);
+                        setTimeout(() => { formulaInputRef.current?.focus(); }, 0);
+                        setStatus(`Inserted ${fn.signature} into formula bar`);
+                      }}
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        background: "#fff",
+                        border: "none",
+                        borderBottom: `1px solid ${BORDER}`,
+                        padding: "8px 12px",
+                        cursor: "pointer",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <strong style={{ fontSize: 12, color: t.accentText, fontFamily: "Consolas, monospace" }}>{fn.signature}</strong>
+                        <span style={{ fontSize: 10, color: "#605e5c", background: "#f3f2f1", padding: "1px 6px", borderRadius: 10 }}>{fn.category}</span>
+                      </div>
+                      <span style={{ fontSize: 11.5, color: "#444" }}>{fn.description}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="sheet-dialog-footer">
+                <span style={{ fontSize: 11, color: "#605e5c", marginRight: "auto" }}>Showing {filtered.length} of {FORMULA_FUNCTIONS.length} functions</span>
+                <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowFunctionPicker(false)}>Close</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {showTableStylesGallery && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 206, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowTableStylesGallery(false)}>
+          <div className="sheet-dialog" style={{ width: "min(560px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Format as Table" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Format as Table</div>
+                <div className="sheet-dialog-subtitle">Choose a table style for {rectToRef(selectedDataRect())}</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close Format as Table" onClick={() => setShowTableStylesGallery(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input type="checkbox" checked={tableStyleHasHeader} onChange={(e) => setTableStyleHasHeader(e.target.checked)} />
+                My table has headers
+              </label>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 10 }}>
+                {TABLE_STYLE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => applyTableStylePreset(preset.id)}
+                    style={{ padding: 0, border: `1px solid ${preset.borderColor}`, borderRadius: 4, overflow: "hidden", cursor: "pointer", background: "#fff", textAlign: "left" }}
+                  >
+                    <div style={{ background: preset.headerBg, color: preset.headerColor, padding: "5px 8px", fontSize: 11, fontWeight: 700 }}>{preset.label}</div>
+                    <div style={{ background: preset.bodyBg, padding: "4px 8px", fontSize: 10, color: "#444" }}>Row 1 · Sample</div>
+                    <div style={{ background: preset.bandBg, padding: "4px 8px", fontSize: 10, color: "#444" }}>Row 2 · Banded</div>
+                    <div style={{ background: preset.bodyBg, padding: "4px 8px", fontSize: 10, color: "#444" }}>Row 3 · Sample</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowTableStylesGallery(false)}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showMultiSortDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 206, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowMultiSortDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Custom Sort" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Custom Multi-Level Sort</div>
+                <div className="sheet-dialog-subtitle">Sort rows by up to 3 columns in priority order</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close Custom Sort" onClick={() => setShowMultiSortDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <label style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input type="checkbox" checked={multiSortHasHeader} onChange={(e) => setMultiSortHasHeader(e.target.checked)} />
+                My data has headers (keep row 1 fixed)
+              </label>
+              {multiSortLevels.map((lv, idx) => (
+                <div key={idx} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", border: `1px solid ${BORDER}`, borderRadius: 4, background: multiSortEnabled[idx] ? "#fff" : "#f8f8f8", opacity: multiSortEnabled[idx] ? 1 : 0.65 }}>
+                  <input
+                    type="checkbox"
+                    aria-label={`Enable sort level ${idx + 1}`}
+                    checked={multiSortEnabled[idx]}
+                    onChange={(e) => setMultiSortEnabled((prev) => prev.map((v, i) => (i === idx ? e.target.checked : v)))}
+                  />
+                  <span style={{ fontSize: 11.5, width: 64, fontWeight: 600 }}>{idx === 0 ? "Sort by" : "Then by"}</span>
+                  <select
+                    aria-label={`Sort level ${idx + 1} column`}
+                    value={lv.col}
+                    onChange={(e) => {
+                      const col = Number(e.target.value);
+                      setMultiSortLevels((prev) => prev.map((item, i) => (i === idx ? { ...item, col } : item)));
+                    }}
+                    style={{ flex: 1, padding: "4px 6px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 3 }}
+                  >
+                    {columns.map((c, cIdx) => {
+                      const hdr = multiSortHasHeader ? String(activeSheet.edits[`0_${cIdx}`] ?? rows[0]?.[cIdx] ?? "").trim() : "";
+                      return (
+                        <option key={cIdx} value={cIdx}>
+                          {colIndexToLetter(cIdx)}{hdr ? ` — ${hdr}` : c.name && c.name !== colIndexToLetter(cIdx) ? ` — ${c.name}` : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <select
+                    aria-label={`Sort level ${idx + 1} order`}
+                    value={lv.direction}
+                    onChange={(e) => {
+                      const direction = e.target.value as "ASC" | "DESC";
+                      setMultiSortLevels((prev) => prev.map((item, i) => (i === idx ? { ...item, direction } : item)));
+                    }}
+                    style={{ width: 112, padding: "4px 6px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 3 }}
+                  >
+                    <option value="ASC">A → Z / Smallest</option>
+                    <option value="DESC">Z → A / Largest</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowMultiSortDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={applyMultiLevelSort}>Sort</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showGoalSeekDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 206, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowGoalSeekDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(440px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Goal Seek" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Goal Seek</div>
+                <div className="sheet-dialog-subtitle">Find the input value that hits a formula target</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close Goal Seek" onClick={() => setShowGoalSeekDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <label className="sheet-dialog-field">
+                <span>Set cell (must contain a formula)</span>
+                <input type="text" value={goalSeekSetRef} onChange={(e) => setGoalSeekSetRef(e.target.value)} placeholder="e.g. C5" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>To value</span>
+                <input type="number" step="any" value={goalSeekTarget} onChange={(e) => setGoalSeekTarget(e.target.value)} placeholder="e.g. 1000" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>By changing cell (input cell)</span>
+                <input type="text" value={goalSeekChangingRef} onChange={(e) => setGoalSeekChangingRef(e.target.value)} placeholder="e.g. B2" />
+              </label>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowGoalSeekDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={runGoalSeekSolver}>Solve</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sheetTabMenu && (() => {
+        const targetSheet = sheets[sheetTabMenu.idx];
+        if (!targetSheet) return null;
+        const tabSwatches = ["#107c41", "#185abd", "#d83b01", "#c50f1f", "#8764b8", "#038387", "#ca5010", "#605e5c"];
+        return (
+          <div
+            className="ribbon-menu-popover"
+            role="menu"
+            onClick={(e) => e.stopPropagation()}
+            style={{ position: "fixed", left: sheetTabMenu.x, top: sheetTabMenu.y, zIndex: 230, background: "#fff", border: `1px solid ${BORDER_STRONG}`, borderRadius: 6, boxShadow: "0 10px 28px rgba(0,0,0,0.2)", padding: 8, minWidth: 190, display: "flex", flexDirection: "column", gap: 4 }}
+          >
+            <div style={{ fontSize: 11, fontWeight: 600, color: "#605e5c", padding: "2px 4px", display: "flex", alignItems: "center", gap: 6 }}>
+              <Icon name="palette" size={13} />
+              <span>Tab Color</span>
+            </div>
+            <div style={{ display: "flex", gap: 5, flexWrap: "wrap", padding: "2px 4px 6px" }}>
+              {tabSwatches.map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  title={color}
+                  aria-label={`Set tab color ${color}`}
+                  onClick={() => {
+                    const idx = sheetTabMenu.idx;
+                    setSheets((prev) => prev.map((sh, i) => (i === idx ? { ...sh, tabColor: color } : sh)));
+                    setWorkbookDirty(true);
+                    setSheetTabMenu(null);
+                  }}
+                  style={{ width: 18, height: 18, borderRadius: 3, background: color, border: targetSheet.tabColor === color ? "2px solid #201f1e" : "1px solid rgba(0,0,0,0.2)", cursor: "pointer", padding: 0 }}
+                />
+              ))}
+              <button
+                type="button"
+                title="Clear tab color"
+                onClick={() => {
+                  const idx = sheetTabMenu.idx;
+                  setSheets((prev) => prev.map((sh, i) => (i === idx ? { ...sh, tabColor: undefined } : sh)));
+                  setWorkbookDirty(true);
+                  setSheetTabMenu(null);
+                }}
+                style={{ fontSize: 10, padding: "1px 6px", border: `1px solid ${BORDER_STRONG}`, borderRadius: 3, background: "#fff", cursor: "pointer" }}
+              >
+                None
+              </button>
+            </div>
+            <div style={{ height: 1, background: BORDER, margin: "2px 0" }} />
+            <button type="button" className="ribbon-menu-item" onClick={() => {
+              setSheetTabMenu(null);
+              const idx = sheetTabMenu.idx;
+              setSheets((prev) => prev.map((sh, i) => (i === idx ? { ...sh, protected: !sh.protected } : sh)));
+              setWorkbookDirty(true);
+            }}><Icon name={targetSheet.protected ? "unlock" : "lock"} size={14} /><span>{targetSheet.protected ? "Unprotect Sheet" : "Protect Sheet"}</span></button>
+          </div>
+        );
+      })()}
 
       {showNameManager && (
         <div style={{ position: "fixed", inset: 0, zIndex: 200, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setShowNameManager(false)}>
