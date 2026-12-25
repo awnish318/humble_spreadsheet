@@ -1,0 +1,1489 @@
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { AgGridReact } from "ag-grid-react";
+import {
+  AllCommunityModule,
+  ModuleRegistry,
+  themeQuartz,
+  type CellClickedEvent,
+  type CellValueChangedEvent,
+  type ColDef,
+} from "ag-grid-community";
+import {
+  colIndexToLetter,
+  evaluateFormula,
+  type ColumnMeta,
+} from "./formulaEngine";
+
+ModuleRegistry.registerModules([AllCommunityModule]);
+
+type QueryPageResult = {
+  columns?: Array<ColumnMeta | string>;
+  rows?: unknown[][];
+  total_rows?: number;
+  elapsed_ms?: number;
+};
+
+type SqlPreset = {
+  label: string;
+  sql: string;
+};
+
+type SortState = {
+  column: string;
+  direction: "ASC" | "DESC";
+} | null;
+
+type DatasetSchemaInfo = {
+  columns: ColumnMeta[];
+  rowCount: number | null;
+  rawText: string | null;
+};
+
+type AiAssistantResponse = {
+  reply: string;
+  sql: string | null;
+};
+
+type ChatMessage = {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  sql?: string | null;
+};
+
+type RibbonTab = "Home" | "Insert" | "Formulas" | "Data" | "View" | "Copilot";
+
+type NumberFormat = "general" | "comma" | "currency" | "percent";
+
+type CellStyleMeta = {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  align?: "left" | "center" | "right";
+  color?: string;
+  bg?: string;
+  numFmt?: NumberFormat;
+  decimals?: number;
+};
+
+type SheetState = {
+  name: string;
+  sql: string;
+  sort: SortState;
+  offset: number;
+  edits: Record<string, unknown>;
+  styles: Record<string, CellStyleMeta>;
+};
+
+const DEFAULT_DATASET_PATH =
+  "/home/awnish/spreadheet/sheet-engine-cli/big_20m.parquet";
+
+const SQL_PRESETS: SqlPreset[] = [
+  {
+    label: "All Rows",
+    sql: "SELECT * FROM data",
+  },
+  {
+    label: "Category Summary",
+    sql: "SELECT category, COUNT(*) AS rows, AVG(price) AS avg_price FROM data GROUP BY category ORDER BY category",
+  },
+  {
+    label: "Filtered Slice",
+    sql: "SELECT * FROM data WHERE price > 400 AND id > 5000000",
+  },
+];
+
+const EXCEL_GREEN = "#107c41";
+const EXCEL_GREEN_DARK = "#0b5a2f";
+const BORDER = "#d4d4d4";
+
+const ribbonBtnStyle: React.CSSProperties = {
+  background: "#ffffff",
+  border: `1px solid ${BORDER}`,
+  borderRadius: 3,
+  padding: "3px 8px",
+  fontSize: 12,
+  color: "#222",
+  cursor: "pointer",
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 4,
+  whiteSpace: "nowrap",
+};
+
+const activeBtnStyle: React.CSSProperties = {
+  ...ribbonBtnStyle,
+  background: "#e8f3ec",
+  borderColor: EXCEL_GREEN,
+  color: EXCEL_GREEN,
+  fontWeight: 600,
+};
+
+function normalizeResult(raw: unknown): {
+  columns: ColumnMeta[];
+  rows: unknown[][];
+  totalRows: number | null;
+  elapsedMs: number | null;
+} {
+  if (!raw || typeof raw !== "object") {
+    return { columns: [], rows: [], totalRows: null, elapsedMs: null };
+  }
+
+  const res = raw as QueryPageResult;
+  const rows = Array.isArray(res.rows) ? res.rows : [];
+  const totalRows = typeof res.total_rows === "number" ? res.total_rows : null;
+  const elapsedMs = typeof res.elapsed_ms === "number" ? res.elapsed_ms : null;
+
+  const columns: ColumnMeta[] = Array.isArray(res.columns)
+    ? res.columns.map((col, idx) =>
+        typeof col === "string"
+          ? { name: col }
+          : {
+              name: col?.name ?? `col_${idx}`,
+              data_type: col?.data_type,
+            }
+      )
+    : Array.isArray(rows[0])
+    ? rows[0].map((_, idx) => ({ name: `col_${idx}` }))
+    : [];
+
+  return { columns, rows, totalRows, elapsedMs };
+}
+
+function normalizeDatasetInfo(info: unknown): DatasetSchemaInfo {
+  if (!info) {
+    return { columns: [], rowCount: null, rawText: null };
+  }
+  if (typeof info === "string") {
+    return { columns: [], rowCount: null, rawText: info };
+  }
+  if (typeof info !== "object") {
+    return { columns: [], rowCount: null, rawText: String(info) };
+  }
+
+  const obj = info as Record<string, unknown>;
+  const rawCols = Array.isArray(obj.columns)
+    ? obj.columns
+    : Array.isArray(obj.schema)
+    ? obj.schema
+    : Array.isArray(obj.fields)
+    ? obj.fields
+    : [];
+
+  const columns: ColumnMeta[] = rawCols.map((col, idx) => {
+    if (typeof col === "string") return { name: col };
+    if (col && typeof col === "object") {
+      const c = col as Record<string, unknown>;
+      return {
+        name: String(c.name ?? c.field_name ?? `col_${idx}`),
+        data_type:
+          typeof c.data_type === "string"
+            ? c.data_type
+            : typeof c.type === "string"
+            ? c.type
+            : undefined,
+      };
+    }
+    return { name: `col_${idx}` };
+  });
+
+  const rowCount =
+    typeof obj.row_count === "number"
+      ? obj.row_count
+      : typeof obj.total_rows === "number"
+      ? obj.total_rows
+      : typeof obj.num_rows === "number"
+      ? obj.num_rows
+      : null;
+
+  const rawText =
+    columns.length === 0 && rowCount === null ? JSON.stringify(info) : null;
+
+  return { columns, rowCount, rawText };
+}
+
+function buildSortedSql(baseSql: string, sort: SortState): string {
+  const cleaned = baseSql.trim().replace(/;+\s*$/, "");
+  if (!sort) return cleaned;
+  const escapedCol = sort.column.replace(/"/g, '""');
+  return `SELECT * FROM (${cleaned}) AS _sorted ORDER BY "${escapedCol}" ${sort.direction}`;
+}
+
+function formatCellValue(cell: unknown, meta?: CellStyleMeta): string {
+  if (cell === null || cell === undefined) return "NULL";
+  if (typeof cell === "number") {
+    if (!Number.isFinite(cell)) return String(cell);
+    const dec = meta?.decimals ?? (Number.isInteger(cell) ? 0 : 2);
+    switch (meta?.numFmt) {
+      case "currency":
+        return `$${cell.toLocaleString(undefined, {
+          minimumFractionDigits: dec,
+          maximumFractionDigits: dec,
+        })}`;
+      case "percent":
+        return `${(cell * 100).toFixed(dec)}%`;
+      case "comma":
+        return cell.toLocaleString(undefined, {
+          minimumFractionDigits: dec,
+          maximumFractionDigits: dec,
+        });
+      default:
+        return Number.isInteger(cell)
+          ? cell.toLocaleString()
+          : cell.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    }
+  }
+  if (typeof cell === "boolean") return cell ? "true" : "false";
+  return String(cell);
+}
+
+export default function App() {
+  const [filePath, setFilePath] = useState<string>(DEFAULT_DATASET_PATH);
+  const [datasetInfo, setDatasetInfo] = useState<DatasetSchemaInfo | null>(null);
+  const [rawResult, setRawResult] = useState<unknown>(null);
+  const [limit, setLimit] = useState<number>(100);
+  const [status, setStatus] = useState<string>("Ready — click Open Path first");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+
+  // Multi-sheet state
+  const [sheets, setSheets] = useState<SheetState[]>([
+    {
+      name: "Sheet1",
+      sql: SQL_PRESETS[0].sql,
+      sort: null,
+      offset: 0,
+      edits: {},
+      styles: {},
+    },
+  ]);
+  const [activeSheetIdx, setActiveSheetIdx] = useState<number>(0);
+  const activeSheet = sheets[activeSheetIdx] ?? sheets[0];
+
+  // Undo / Redo history for cell edits & styles
+  const [history, setHistory] = useState<
+    Array<{ edits: Record<string, unknown>; styles: Record<string, CellStyleMeta> }>
+  >([]);
+  const [future, setFuture] = useState<
+    Array<{ edits: Record<string, unknown>; styles: Record<string, CellStyleMeta> }>
+  >([]);
+
+  // Find & Replace
+  const [showFindReplace, setShowFindReplace] = useState<boolean>(false);
+  const [findText, setFindText] = useState<string>("");
+  const [replaceText, setReplaceText] = useState<string>("");
+
+  // Conditional Formatting
+  const [cfEnabled, setCfEnabled] = useState<boolean>(false);
+  const [cfThreshold, setCfThreshold] = useState<number>(400);
+
+  // Excel ribbon, selection & view state
+  const [activeTab, setActiveTab] = useState<RibbonTab>("Home");
+  const [activeCellPos, setActiveCellPos] = useState<{
+    row: number;
+    col: number;
+  }>({ row: 0, col: 0 });
+  const [activeCellRef, setActiveCellRef] = useState<string>("A1");
+  const [activeCellPreview, setActiveCellPreview] = useState<string>("");
+  const [formulaResult, setFormulaResult] = useState<string | null>(null);
+  const [quickFilter, setQuickFilter] = useState<string>("");
+  const [showSchemaBar, setShowSchemaBar] = useState<boolean>(true);
+  const [showLetters, setShowLetters] = useState<boolean>(true);
+  const [showGridlines, setShowGridlines] = useState<boolean>(true);
+  const [showChart, setShowChart] = useState<boolean>(false);
+  const [freezeFirstCol, setFreezeFirstCol] = useState<boolean>(false);
+
+  // Copilot (In-House Ollama AI) drawer state
+  const [copilotOpen, setCopilotOpen] = useState<boolean>(true);
+  const [ollamaModel, setOllamaModel] = useState<string>("qwen2.5-coder:7b");
+  const [aiInput, setAiInput] = useState<string>("");
+  const [chat, setChat] = useState<ChatMessage[]>([
+    {
+      id: 0,
+      role: "assistant",
+      text: "Hi! I'm your Sheet Desktop Copilot running locally on Ollama. Say hello, ask about your columns, or ask me to filter/summarize your data.",
+    },
+  ]);
+  const msgIdRef = useRef(1);
+
+  function updateActiveSheet(patch: Partial<SheetState>) {
+    setSheets((prev) =>
+      prev.map((s, idx) => (idx === activeSheetIdx ? { ...s, ...patch } : s))
+    );
+  }
+
+  function pushHistory() {
+    setHistory((prev) => [
+      ...prev.slice(-29),
+      { edits: { ...activeSheet.edits }, styles: { ...activeSheet.styles } },
+    ]);
+    setFuture([]);
+  }
+
+  function handleUndo() {
+    if (history.length === 0) return;
+    const prev = history[history.length - 1];
+    setHistory((h) => h.slice(0, -1));
+    setFuture((f) => [
+      { edits: { ...activeSheet.edits }, styles: { ...activeSheet.styles } },
+      ...f,
+    ]);
+    updateActiveSheet({ edits: prev.edits, styles: prev.styles });
+    setStatus("Undid last change");
+  }
+
+  function handleRedo() {
+    if (future.length === 0) return;
+    const next = future[0];
+    setFuture((f) => f.slice(1));
+    setHistory((h) => [
+      ...h,
+      { edits: { ...activeSheet.edits }, styles: { ...activeSheet.styles } },
+    ]);
+    updateActiveSheet({ edits: next.edits, styles: next.styles });
+    setStatus("Redid change");
+  }
+
+  function updateActiveCellStyle(patch: Partial<CellStyleMeta>) {
+    pushHistory();
+    const key = `${activeCellPos.row}_${activeCellPos.col}`;
+    const current = activeSheet.styles[key] ?? {};
+    updateActiveSheet({
+      styles: { ...activeSheet.styles, [key]: { ...current, ...patch } },
+    });
+  }
+
+  const activeCellStyle =
+    activeSheet.styles[`${activeCellPos.row}_${activeCellPos.col}`] ?? {};
+
+  const schemaSummary = useMemo(() => {
+    if (!datasetInfo || datasetInfo.columns.length === 0) return "";
+    return datasetInfo.columns
+      .map((c) => `${c.name}${c.data_type ? ` (${c.data_type})` : ""}`)
+      .join(", ");
+  }, [datasetInfo]);
+
+  const fileName = useMemo(() => {
+    const parts = filePath.split(/[/\\]/);
+    return parts[parts.length - 1] || "Workbook1";
+  }, [filePath]);
+
+  async function applyOpenedDataset(targetPath: string) {
+    setFilePath(targetPath);
+    setRawResult(null);
+    updateActiveSheet({ sort: null, offset: 0, edits: {}, styles: {} });
+    setHistory([]);
+    setFuture([]);
+    setStatus("Registering dataset...");
+    const info = await invoke("open_dataset", { path: targetPath });
+    console.log("open_dataset result:", info);
+    setDatasetInfo(normalizeDatasetInfo(info));
+    setStatus(`Loaded: ${targetPath}`);
+  }
+
+  async function onPickAndOpen() {
+    setError(null);
+    setBusy(true);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: "Datasets",
+            extensions: ["parquet", "csv", "xlsx", "arrow", "json"],
+          },
+        ],
+      });
+
+      const chosen = Array.isArray(selected) ? selected[0] : selected;
+      const targetPath = chosen || filePath;
+      if (!targetPath) {
+        setStatus("No file selected");
+        return;
+      }
+
+      await applyOpenedDataset(targetPath);
+    } catch (err) {
+      setError(String(err));
+      setStatus("Failed to open dataset");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onOpenExistingPath() {
+    if (!filePath.trim()) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await applyOpenedDataset(filePath.trim());
+    } catch (err) {
+      setError(String(err));
+      setStatus("Failed to open dataset");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runPage(
+    nextOffset = activeSheet.offset,
+    nextLimit = limit,
+    sqlOverride = activeSheet.sql,
+    sortOverride: SortState = activeSheet.sort
+  ) {
+    const trimmed = sqlOverride.trim();
+    if (!trimmed) {
+      setError("SQL query cannot be empty.");
+      setStatus("Query skipped");
+      return;
+    }
+
+    if (trimmed.startsWith("=")) {
+      const { columns, rows } = normalizeResult(rawResult);
+      const result = evaluateFormula(trimmed, rows, columns, activeSheet.edits);
+      setFormulaResult(`${trimmed}  →  ${result}`);
+      setStatus("Formula evaluated");
+      return;
+    }
+
+    setFormulaResult(null);
+    setError(null);
+    setBusy(true);
+    const effectiveSql = buildSortedSql(trimmed, sortOverride);
+    try {
+      setStatus(`Querying offset=${nextOffset}, limit=${nextLimit}...`);
+      const res = await invoke("run_query_page", {
+        sql: effectiveSql,
+        offset: nextOffset,
+        limit: nextLimit,
+      });
+      console.log("run_query_page raw result:", res);
+      setRawResult(res);
+      updateActiveSheet({ offset: nextOffset, sort: sortOverride });
+      setLimit(nextLimit);
+      setStatus("Query complete");
+    } catch (err) {
+      setError(String(err));
+      setStatus("Query failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onSendChat(autoRun = false) {
+    const prompt = aiInput.trim();
+    if (!prompt) {
+      setError("Enter a message or question for the assistant.");
+      return;
+    }
+    setError(null);
+    setAiInput("");
+
+    const userMsg: ChatMessage = {
+      id: msgIdRef.current++,
+      role: "user",
+      text: prompt,
+    };
+    setChat((prev) => [...prev, userMsg]);
+    setBusy(true);
+    setStatus(`Asking Ollama (${ollamaModel})...`);
+
+    try {
+      const res = await invoke<AiAssistantResponse>("ask_ai_assistant", {
+        prompt,
+        schemaSummary,
+        model: ollamaModel,
+      });
+
+      setChat((prev) => [
+        ...prev,
+        {
+          id: msgIdRef.current++,
+          role: "assistant",
+          text: res.reply,
+          sql: res.sql,
+        },
+      ]);
+
+      if (res.sql && res.sql.trim()) {
+        updateActiveSheet({ sql: res.sql, sort: null, offset: 0 });
+        setStatus("AI replied and updated SQL");
+        if (autoRun) {
+          await runPage(0, limit, res.sql, null);
+        }
+      } else {
+        setStatus("AI replied");
+      }
+    } catch (err) {
+      setError(String(err));
+      setChat((prev) => [
+        ...prev,
+        {
+          id: msgIdRef.current++,
+          role: "assistant",
+          text: `Error reaching Ollama: ${String(err)}`,
+        },
+      ]);
+      setStatus("AI assistant failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleApplyPreset(presetSql: string) {
+    updateActiveSheet({ sql: presetSql, sort: null, offset: 0 });
+  }
+
+  function handleFormulaKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Enter" && !busy) {
+      e.preventDefault();
+      void runPage(0, limit, activeSheet.sql, activeSheet.sort);
+    }
+  }
+
+  function handleCellClicked(e: CellClickedEvent) {
+    const colId = e.column.getColId();
+    if (colId.startsWith("c_")) {
+      const colIdx = Number(colId.slice(2));
+      const rowIdx = e.rowIndex ?? 0;
+      const meta = activeSheet.styles[`${rowIdx}_${colIdx}`];
+      setActiveCellPos({ row: rowIdx, col: colIdx });
+      setActiveCellRef(
+        `${colIndexToLetter(colIdx)}${rowIdx + activeSheet.offset + 1}`
+      );
+      setActiveCellPreview(formatCellValue(e.value, meta));
+    }
+  }
+
+  function handleCellValueChanged(e: CellValueChangedEvent) {
+    const colId = e.column.getColId();
+    if (colId.startsWith("c_") && e.rowIndex != null) {
+      pushHistory();
+      const colIdx = Number(colId.slice(2));
+      const key = `${e.rowIndex}_${colIdx}`;
+      updateActiveSheet({
+        edits: { ...activeSheet.edits, [key]: e.newValue },
+      });
+      setStatus(
+        `Edited ${colIndexToLetter(colIdx)}${e.rowIndex + activeSheet.offset + 1}`
+      );
+    }
+  }
+
+  async function onExport() {
+    setError(null);
+    setBusy(true);
+    try {
+      const picked = await save({
+        filters: [
+          { name: "Data Output", extensions: ["parquet", "csv", "xlsx"] },
+        ],
+      });
+      if (!picked) {
+        setStatus("Export cancelled");
+        return;
+      }
+
+      const hasSupportedExt = /\.(parquet|csv|xlsx)$/i.test(picked);
+      const outPath = hasSupportedExt ? picked : `${picked}.parquet`;
+      const effectiveSql = buildSortedSql(activeSheet.sql, activeSheet.sort);
+
+      setStatus(`Exporting to ${outPath}...`);
+      await invoke("export_dataset", { sql: effectiveSql, outPath });
+      setStatus(`Exported to ${outPath}`);
+    } catch (err) {
+      setError(String(err));
+      setStatus("Export failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const { columns, rows, totalRows, elapsedMs } = normalizeResult(rawResult);
+  const currentPage = Math.floor(activeSheet.offset / limit) + 1;
+  const totalPages =
+    totalRows !== null ? Math.max(1, Math.ceil(totalRows / limit)) : null;
+  const isLastPage =
+    totalRows !== null
+      ? activeSheet.offset + limit >= totalRows
+      : rows.length < limit;
+
+  function handleReplaceAll() {
+    if (!findText) return;
+    pushHistory();
+    const nextEdits = { ...activeSheet.edits };
+    let count = 0;
+    rows.forEach((row, rIdx) => {
+      row.forEach((cell, cIdx) => {
+        const key = `${rIdx}_${cIdx}`;
+        const cur = key in nextEdits ? nextEdits[key] : cell;
+        if (cur !== null && cur !== undefined && String(cur).includes(findText)) {
+          nextEdits[key] = String(cur).split(findText).join(replaceText);
+          count++;
+        }
+      });
+    });
+    updateActiveSheet({ edits: nextEdits });
+    setStatus(`Replaced ${count} occurrence(s) of "${findText}"`);
+  }
+
+  const activeColStats = useMemo(() => {
+    const colIdx = activeCellPos.col;
+    const nums = rows
+      .map((r, rIdx) => {
+        const edited = activeSheet.edits[`${rIdx}_${colIdx}`];
+        const v = edited !== undefined ? edited : r[colIdx];
+        return Number(v);
+      })
+      .filter((n) => Number.isFinite(n));
+    if (nums.length === 0) return null;
+    const sum = nums.reduce((a, b) => a + b, 0);
+    return {
+      count: nums.length,
+      sum,
+      avg: sum / nums.length,
+      min: Math.min(...nums),
+      max: Math.max(...nums),
+    };
+  }, [rows, activeCellPos.col, activeSheet.edits]);
+
+  const excelTheme = useMemo(
+    () =>
+      themeQuartz.withParams({
+        borderColor: showGridlines ? "#d4d4d4" : "transparent",
+        headerBackgroundColor: "#f3f2f1",
+        headerTextColor: "#323130",
+        headerFontSize: 12,
+        headerFontWeight: 600,
+        fontSize: 12,
+        rowHeight: 24,
+        headerHeight: 26,
+        cellHorizontalPadding: 8,
+        columnBorder: showGridlines,
+        rowBorder: showGridlines,
+      }),
+    [showGridlines]
+  );
+
+  const columnDefs = useMemo<ColDef[]>(() => {
+    const rowIndexCol: ColDef = {
+      headerName: "#",
+      width: 64,
+      minWidth: 50,
+      maxWidth: 96,
+      pinned: "left",
+      sortable: false,
+      filter: false,
+      editable: false,
+      resizable: true,
+      valueGetter: (params) =>
+        params.node?.rowIndex != null
+          ? activeSheet.offset + params.node.rowIndex + 1
+          : "",
+      cellStyle: {
+        backgroundColor: "#f3f2f1",
+        color: "#605e5c",
+        textAlign: "right",
+        fontSize: "11px",
+        borderRight: "1px solid #c8c6c4",
+      },
+    };
+
+    const dataCols: ColDef[] = columns.map((col, idx) => ({
+      headerName: showLetters
+        ? `${colIndexToLetter(idx)} · ${
+            col.data_type ? `${col.name} (${col.data_type})` : col.name
+          }`
+        : col.data_type
+        ? `${col.name} (${col.data_type})`
+        : col.name,
+      headerTooltip: col.data_type ? `${col.name} (${col.data_type})` : col.name,
+      field: `c_${idx}`,
+      pinned: freezeFirstCol && idx === 0 ? "left" : undefined,
+      sortable: true,
+      resizable: true,
+      filter: true,
+      editable: true,
+      minWidth: 120,
+      valueFormatter: (params) => {
+        const meta =
+          params.node?.rowIndex != null
+            ? activeSheet.styles[`${params.node.rowIndex}_${idx}`]
+            : undefined;
+        return formatCellValue(params.value, meta);
+      },
+      cellStyle: (params) => {
+        const meta =
+          params.node?.rowIndex != null
+            ? activeSheet.styles[`${params.node.rowIndex}_${idx}`]
+            : undefined;
+        const style: Record<string, string> = {};
+        if (meta?.bold) style.fontWeight = "700";
+        if (meta?.italic) style.fontStyle = "italic";
+        if (meta?.underline) style.textDecoration = "underline";
+        if (meta?.color) style.color = meta.color;
+        if (meta?.bg) style.backgroundColor = meta.bg;
+        if (meta?.align) {
+          style.textAlign = meta.align;
+        } else if (typeof params.value === "number") {
+          style.textAlign = "right";
+          style.fontVariantNumeric = "tabular-nums";
+        }
+        if (cfEnabled && typeof params.value === "number" && !meta?.bg) {
+          if (params.value >= cfThreshold) {
+            style.backgroundColor = "#dff6dd";
+            style.color = "#107c41";
+          } else {
+            style.backgroundColor = "#fde7e9";
+            style.color = "#a4262c";
+          }
+        }
+        if (params.value === null || params.value === undefined) {
+          style.color = "#a19f9d";
+          style.fontStyle = meta?.italic ? "italic" : "normal";
+        }
+        return style;
+      },
+    }));
+
+    return [rowIndexCol, ...dataCols];
+  }, [
+    columns,
+    activeSheet.offset,
+    activeSheet.styles,
+    showLetters,
+    freezeFirstCol,
+    cfEnabled,
+    cfThreshold,
+  ]);
+
+  const rowData = useMemo(() => {
+    return rows.map((row, rIdx) => {
+      const obj: Record<string, unknown> = {};
+      if (Array.isArray(row)) {
+        row.forEach((cell, cIdx) => {
+          const edited = activeSheet.edits[`${rIdx}_${cIdx}`];
+          obj[`c_${cIdx}`] = edited !== undefined ? edited : cell;
+        });
+      }
+      return obj;
+    });
+  }, [rows, activeSheet.edits]);
+
+  const defaultColDef = useMemo<ColDef>(
+    () => ({
+      flex: 1,
+      minWidth: 110,
+      resizable: true,
+      sortable: true,
+      filter: true,
+    }),
+    []
+  );
+
+  const chartBars = useMemo(() => {
+    if (!showChart || rows.length === 0) return [];
+    const colIdx = activeCellPos.col;
+    const vals = rows.slice(0, 16).map((r, i) => ({
+      label: String(r[0] ?? i + 1),
+      val: Number(r[colIdx]),
+    }));
+    const valid = vals.filter((x) => Number.isFinite(x.val));
+    if (valid.length === 0) return [];
+    const maxVal = Math.max(...valid.map((x) => Math.abs(x.val)), 1);
+    return valid.map((x) => ({
+      ...x,
+      pct: Math.max(4, (Math.abs(x.val) / maxVal) * 100),
+    }));
+  }, [showChart, rows, activeCellPos.col]);
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100vh",
+        width: "100vw",
+        overflow: "hidden",
+        fontFamily: '"Segoe UI", system-ui, -apple-system, sans-serif',
+        backgroundColor: "#f3f2f1",
+        color: "#201f1e",
+      }}
+    >
+      {/* 1. Excel Green Title Bar */}
+      <div
+        style={{
+          height: 36,
+          backgroundColor: EXCEL_GREEN,
+          color: "#ffffff",
+          display: "flex",
+          alignItems: "center",
+          padding: "0 12px",
+          gap: 10,
+          fontSize: 13,
+          flexShrink: 0,
+        }}
+      >
+        <strong>Sheet Desktop</strong>
+        <span style={{ opacity: 0.45 }}>|</span>
+        <span
+          style={{
+            fontSize: 12,
+            opacity: 0.92,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+          title={filePath}
+        >
+          {fileName}
+          {datasetInfo?.rowCount != null
+            ? ` (${datasetInfo.rowCount.toLocaleString()} rows)`
+            : ""}
+        </span>
+
+        <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+          <button
+            type="button"
+            onClick={() => void onPickAndOpen()}
+            disabled={busy}
+            style={{
+              background: "rgba(255,255,255,0.14)",
+              color: "#fff",
+              border: "1px solid rgba(255,255,255,0.28)",
+              borderRadius: 3,
+              padding: "3px 10px",
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Browse File
+          </button>
+          <button
+            type="button"
+            onClick={() => void onExport()}
+            disabled={busy}
+            style={{
+              background: "rgba(255,255,255,0.14)",
+              color: "#fff",
+              border: "1px solid rgba(255,255,255,0.28)",
+              borderRadius: 3,
+              padding: "3px 10px",
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Export Query
+          </button>
+          <button
+            type="button"
+            onClick={() => setCopilotOpen((v) => !v)}
+            style={{
+              background: copilotOpen ? "#ffffff" : EXCEL_GREEN_DARK,
+              color: copilotOpen ? EXCEL_GREEN : "#ffffff",
+              border: "1px solid rgba(255,255,255,0.4)",
+              borderRadius: 3,
+              padding: "3px 12px",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            {copilotOpen ? "Hide Copilot" : "✦ Copilot"}
+          </button>
+        </div>
+      </div>
+
+      {/* 2. Excel Ribbon Tabs */}
+      <div
+        style={{
+          display: "flex",
+          backgroundColor: "#f3f2f1",
+          borderBottom: `1px solid ${BORDER}`,
+          padding: "0 10px",
+          gap: 2,
+          flexShrink: 0,
+        }}
+      >
+        {(
+          ["Home", "Insert", "Formulas", "Data", "View", "Copilot"] as RibbonTab[]
+        ).map((tab) => {
+          const active = activeTab === tab;
+          return (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              style={{
+                background: active ? "#ffffff" : "transparent",
+                border: "none",
+                borderBottom: active
+                  ? `2px solid ${EXCEL_GREEN}`
+                  : "2px solid transparent",
+                padding: "6px 14px",
+                fontSize: 12,
+                fontWeight: active ? 600 : 400,
+                color: active ? EXCEL_GREEN : "#323130",
+                cursor: "pointer",
+              }}
+            >
+              {tab}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 3. Ribbon Toolbar */}
+      <div
+        style={{
+          minHeight: 42,
+          backgroundColor: "#ffffff",
+          borderBottom: `1px solid ${BORDER}`,
+          display: "flex",
+          alignItems: "center",
+          padding: "4px 10px",
+          gap: 6,
+          flexWrap: "wrap",
+          flexShrink: 0,
+        }}
+      >
+        {activeTab === "Home" && (
+          <>
+            <input
+              type="text"
+              value={filePath}
+              onChange={(e) => setFilePath(e.target.value)}
+              style={{
+                width: 240,
+                maxWidth: "35vw",
+                padding: "3px 8px",
+                fontSize: 12,
+                border: `1px solid ${BORDER}`,
+                borderRadius: 3,
+              }}
+              placeholder="/path/to/dataset.parquet"
+            />
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() => void onOpenExistingPath()}
+              disabled={busy}
+            >
+              Open Path
+            </button>
+            <button
+              type="button"
+              style={{
+                ...ribbonBtnStyle,
+                background: EXCEL_GREEN,
+                color: "#fff",
+                borderColor: EXCEL_GREEN,
+              }}
+              onClick={() =>
+                void runPage(0, limit, activeSheet.sql, activeSheet.sort)
+              }
+              disabled={busy}
+            >
+              Run Query
+            </button>
+
+            <span style={{ width: 1, height: 20, background: BORDER }} />
+
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={handleUndo}
+              disabled={history.length === 0}
+              title="Undo"
+            >
+              ↶ Undo
+            </button>
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={handleRedo}
+              disabled={future.length === 0}
+              title="Redo"
+            >
+              ↷ Redo
+            </button>
+            <button
+              type="button"
+              style={showFindReplace ? activeBtnStyle : ribbonBtnStyle}
+              onClick={() => setShowFindReplace((v) => !v)}
+            >
+              Find/Replace
+            </button>
+
+            <span style={{ width: 1, height: 20, background: BORDER }} />
+
+            <button
+              type="button"
+              style={activeCellStyle.bold ? activeBtnStyle : ribbonBtnStyle}
+              onClick={() => updateActiveCellStyle({ bold: !activeCellStyle.bold })}
+              title="Bold"
+            >
+              <strong>B</strong>
+            </button>
+            <button
+              type="button"
+              style={activeCellStyle.italic ? activeBtnStyle : ribbonBtnStyle}
+              onClick={() =>
+                updateActiveCellStyle({ italic: !activeCellStyle.italic })
+              }
+              title="Italic"
+            >
+              <em>I</em>
+            </button>
+            <button
+              type="button"
+              style={activeCellStyle.underline ? activeBtnStyle : ribbonBtnStyle}
+              onClick={() =>
+                updateActiveCellStyle({ underline: !activeCellStyle.underline })
+              }
+              title="Underline"
+            >
+              <u>U</u>
+            </button>
+
+            <button
+              type="button"
+              style={
+                activeCellStyle.align === "left" ? activeBtnStyle : ribbonBtnStyle
+              }
+              onClick={() => updateActiveCellStyle({ align: "left" })}
+            >
+              Left
+            </button>
+            <button
+              type="button"
+              style={
+                activeCellStyle.align === "center"
+                  ? activeBtnStyle
+                  : ribbonBtnStyle
+              }
+              onClick={() => updateActiveCellStyle({ align: "center" })}
+            >
+              Center
+            </button>
+            <button
+              type="button"
+              style={
+                activeCellStyle.align === "right"
+                  ? activeBtnStyle
+                  : ribbonBtnStyle
+              }
+              onClick={() => updateActiveCellStyle({ align: "right" })}
+            >
+              Right
+            </button>
+
+            <label
+              style={{
+                fontSize: 11,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+              }}
+            >
+              Fill
+              <input
+                type="color"
+                value={activeCellStyle.bg || "#fff59d"}
+                onChange={(e) => updateActiveCellStyle({ bg: e.target.value })}
+                style={{
+                  width: 22,
+                  height: 22,
+                  padding: 0,
+                  border: "none",
+                  cursor: "pointer",
+                }}
+              />
+            </label>
+            <label
+              style={{
+                fontSize: 11,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+              }}
+            >
+              Text
+              <input
+                type="color"
+                value={activeCellStyle.color || "#201f1e"}
+                onChange={(e) => updateActiveCellStyle({ color: e.target.value })}
+                style={{
+                  width: 22,
+                  height: 22,
+                  padding: 0,
+                  border: "none",
+                  cursor: "pointer",
+                }}
+              />
+            </label>
+
+            <button
+              type="button"
+              style={
+                activeCellStyle.numFmt === "currency"
+                  ? activeBtnStyle
+                  : ribbonBtnStyle
+              }
+              onClick={() =>
+                updateActiveCellStyle({ numFmt: "currency", decimals: 2 })
+              }
+              title="Currency format"
+            >
+              $
+            </button>
+            <button
+              type="button"
+              style={
+                activeCellStyle.numFmt === "percent"
+                  ? activeBtnStyle
+                  : ribbonBtnStyle
+              }
+              onClick={() =>
+                updateActiveCellStyle({ numFmt: "percent", decimals: 1 })
+              }
+              title="Percent format"
+            >
+              %
+            </button>
+            <button
+              type="button"
+              style={
+                activeCellStyle.numFmt === "comma"
+                  ? activeBtnStyle
+                  : ribbonBtnStyle
+              }
+              onClick={() =>
+                updateActiveCellStyle({ numFmt: "comma", decimals: 2 })
+              }
+              title="Comma format"
+            >
+              ,
+            </button>
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() =>
+                updateActiveCellStyle({
+                  decimals: Math.min(6, (activeCellStyle.decimals ?? 2) + 1),
+                })
+              }
+              title="Increase Decimal"
+            >
+              .00+
+            </button>
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() =>
+                updateActiveCellStyle({
+                  decimals: Math.max(0, (activeCellStyle.decimals ?? 2) - 1),
+                })
+              }
+              title="Decrease Decimal"
+            >
+              .0-
+            </button>
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() => {
+                pushHistory();
+                const key = `${activeCellPos.row}_${activeCellPos.col}`;
+                const next = { ...activeSheet.styles };
+                delete next[key];
+                updateActiveSheet({ styles: next });
+              }}
+            >
+              Clear Format
+            </button>
+
+            <span style={{ width: 1, height: 20, background: BORDER }} />
+
+            <label
+              style={{
+                fontSize: 11,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={cfEnabled}
+                onChange={(e) => setCfEnabled(e.target.checked)}
+              />
+              Highlight &gt;=
+              <input
+                type="number"
+                value={cfThreshold}
+                onChange={(e) => setCfThreshold(Number(e.target.value) || 0)}
+                style={{
+                  width: 58,
+                  padding: "2px 4px",
+                  border: `1px solid ${BORDER}`,
+                  borderRadius: 2,
+                }}
+              />
+            </label>
+          </>
+        )}
+
+        {activeTab === "Insert" && (
+          <>
+            <button
+              type="button"
+              style={showChart ? activeBtnStyle : ribbonBtnStyle}
+              onClick={() => setShowChart((v) => !v)}
+            >
+              {showChart ? "Hide Bar Chart" : "Insert Column Bar Chart"}
+            </button>
+            <span style={{ fontSize: 12, color: "#605e5c" }}>
+              Select any numeric column to chart its first 16 rows.
+            </span>
+          </>
+        )}
+
+        {activeTab === "Formulas" && (
+          <>
+            <span style={{ fontSize: 12, color: "#605e5c" }}>AutoSum:</span>
+            {["SUM", "AVG", "MEDIAN", "MIN", "MAX", "COUNT"].map((fn) => (
+              <button
+                key={fn}
+                type="button"
+                style={ribbonBtnStyle}
+                onClick={() => {
+                  const colLetter = colIndexToLetter(activeCellPos.col);
+                  const formula = `=${fn}(${colLetter})`;
+                  updateActiveSheet({ sql: formula });
+                  const result = evaluateFormula(
+                    formula,
+                    rows,
+                    columns,
+                    activeSheet.edits
+                  );
+                  setFormulaResult(`${formula}  →  ${result}`);
+                }}
+              >
+                ={fn}({colIndexToLetter(activeCellPos.col)})
+              </button>
+            ))}
+            <span style={{ fontSize: 11, color: "#605e5c" }}>
+              Tip: Try <code>=SUM(C1:C20)</code>, <code>=COUNTIF(price, "&gt;400")</code>, or{" "}
+              <code>=IF(500&gt;400, "High", "Low")</code>
+            </span>
+          </>
+        )}
+
+        {activeTab === "Data" && (
+          <>
+            <span style={{ fontSize: 12, color: "#444" }}>Presets:</span>
+            {SQL_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                style={ribbonBtnStyle}
+                onClick={() => handleApplyPreset(preset.sql)}
+                disabled={busy}
+              >
+                {preset.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() => {
+                const colName = columns[activeCellPos.col]?.name;
+                if (!colName) return;
+                void runPage(0, limit, activeSheet.sql, {
+                  column: colName,
+                  direction: "ASC",
+                });
+              }}
+              disabled={busy}
+            >
+              Sort A→Z
+            </button>
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() => {
+                const colName = columns[activeCellPos.col]?.name;
+                if (!colName) return;
+                void runPage(0, limit, activeSheet.sql, {
+                  column: colName,
+                  direction: "DESC",
+                });
+              }}
+              disabled={busy}
+            >
+              Sort Z→A
+            </button>
+            {activeSheet.sort && (
+              <button
+                type="button"
+                style={ribbonBtnStyle}
+                onClick={() => {
+                  void runPage(0, limit, activeSheet.sql, null);
+                }}
+                disabled={busy}
+              >
+                Clear SQL Sort ({activeSheet.sort.column}{" "}
+                {activeSheet.sort.direction})
+              </button>
+            )}
+            <input
+              type="text"
+              value={quickFilter}
+              onChange={(e) => setQuickFilter(e.target.value)}
+              placeholder="Filter visible rows..."
+              style={{
+                width: 170,
+                padding: "3px 8px",
+                fontSize: 12,
+                border: `1px solid ${BORDER}`,
+                borderRadius: 3,
+              }}
+            />
+          </>
+        )}
+
+        {activeTab === "View" && (
+          <>
+            <label
+              style={{
+                fontSize: 12,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showGridlines}
+                onChange={(e) => setShowGridlines(e.target.checked)}
+              />
+              Gridlines
+            </label>
+            <label
+              style={{
+                fontSize: 12,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showLetters}
+                onChange={(e) => setShowLetters(e.target.checked)}
+              />
+              Column Letters (A, B, C)
+            </label>
+            <label
+              style={{
+                fontSize: 12,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={freezeFirstCol}
+                onChange={(e) => setFreezeFirstCol(e.target.checked)}
+              />
+              Freeze First Column
+            </label>
+            <label
+              style={{
+                fontSize: 12,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showSchemaBar}
+                onChange={(e) => setShowSchemaBar(e.target.checked)}
+              />
+              Show Schema Bar
+            </label>
+            <label
+              style={{
+                fontSize: 12,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              Limit:
+              <input
+                type="number"
+                min={1}
+                max={10000}
+                value={limit}
+                onChange={(e) =>
+                  setLimit(Math.max(1, Number(e.target.value) || 100))
+                }
+                style={{
+                  width: 68,
+                  padding: "2px 6px",
+                  border: `1px solid ${BORDER}`,
+                  borderRadius: 3,
+                }}
+              />
+            </label>
+          </>
+        )}
+
+        {activeTab === "Copilot" && (
+          <>
+            <span style={{ fontSize: 12, color: "#605e5c" }}>
+              Ollama Model:
+            </span>
+            <input
+              type="text"
+              value={ollamaModel}
+              onChange={(e) => setOllamaModel(e.target.value)}
+              style={{
+                width: 170,
+                padding: "3px 8px",
+                fontSize: 12,
+                fontFamily: "monospace",
+                border: `1px solid ${BORDER}`,
+                borderRadius: 3,
+              }}
+              placeholder="qwen2.5-coder:7b"
+              title="Local Ollama model name"
+            />
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() => setCopilotOpen(true)}
+            >
+              Open Copilot Pane
+            </button>
+            <button
+              type="button"
+              style={ribbonBtnStyle}
+              onClick={() =>
+                setChat([
+                  {
+                    id: msgIdRef.current++,
+                    role: "assistant",
+                    text: "Chat cleared. What would you like to ask about your data?",
+                  },
+                ])
+              }
+            >
+              Clear Chat
+            </button

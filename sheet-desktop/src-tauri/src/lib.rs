@@ -7,7 +7,10 @@ use sheet_engine_cli::{
     register_dataset, save_grid, save_workbook_data, DatasetInfo, NamedRange, QueryPageResult,
     SheetData, WorkbookData, WorkbookSummary,
 };
-use tauri::State;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{Manager, State};
 
 pub struct EngineState {
     pub ctx: SessionContext,
@@ -294,7 +297,7 @@ Return ONLY a single valid SQL SELECT query with no markdown fences, no ```sql b
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     let res = client
-        .post("[http://127.0.0.1:11434/api/generate](http://127.0.0.1:11434/api/generate)")
+        .post("http://127.0.0.1:11434/api/generate")
         .json(&OllamaGenerateRequest {
             model: &model_name,
             prompt: &full_prompt,
@@ -303,7 +306,7 @@ Return ONLY a single valid SQL SELECT query with no markdown fences, no ```sql b
         })
         .send()
         .await
-        .map_err(|e| format!("Failed to reach Ollama at [http://127.0.0.1:11434](http://127.0.0.1:11434): {e}"))?;
+        .map_err(|e| format!("Failed to reach Ollama at http://127.0.0.1:11434: {e}"))?;
 
     if !res.status().is_success() {
         let status = res.status();
@@ -328,6 +331,179 @@ Return ONLY a single valid SQL SELECT query with no markdown fences, no ```sql b
     Ok(cleaned)
 }
 
+const RECOVERY_FILE_NAME: &str = "recovery-draft.json";
+const MAX_RECOVERY_DRAFT_BYTES: usize = 100 * 1024 * 1024;
+
+fn recovery_draft_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not resolve app data directory: {error}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create app data directory: {error}"))?;
+    Ok(dir.join(RECOVERY_FILE_NAME))
+}
+
+fn recovery_temp_path(path: &Path, label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let ordinal = COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".recovery-draft.{label}-{}-{nanos}-{ordinal}",
+        std::process::id()
+    ))
+}
+
+#[tauri::command]
+fn save_recovery_draft(app: tauri::AppHandle, draft: String) -> Result<(), String> {
+    if draft.len() > MAX_RECOVERY_DRAFT_BYTES {
+        return Err("Recovery draft is too large to autosave.".to_string());
+    }
+    serde_json::from_str::<serde_json::Value>(&draft)
+        .map_err(|error| format!("Invalid recovery draft: {error}"))?;
+    let path = recovery_draft_path(&app)?;
+    let temp = recovery_temp_path(&path, "tmp");
+    if let Err(error) = std::fs::write(&temp, draft.as_bytes()) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Could not write recovery draft: {error}"));
+    }
+    match std::fs::rename(&temp, &path) {
+        Ok(()) => return Ok(()),
+        Err(first_error) => {
+            if !path.exists() {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("Could not save recovery draft: {first_error}"));
+            }
+            // Windows does not overwrite an existing destination with rename.
+            // Move the old draft aside and restore it if the replacement fails.
+            let backup = recovery_temp_path(&path, "bak");
+            if let Err(error) = std::fs::rename(&path, &backup) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("Could not replace recovery draft: {error}"));
+            }
+            match std::fs::rename(&temp, &path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = std::fs::rename(&backup, &path);
+                    let _ = std::fs::remove_file(&temp);
+                    Err(format!("Could not replace recovery draft: {error}"))
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn load_recovery_draft(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let path = recovery_draft_path(&app)?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not inspect recovery draft: {error}")),
+    };
+    if metadata.len() > MAX_RECOVERY_DRAFT_BYTES as u64 {
+        return Ok(None);
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            if text.len() > MAX_RECOVERY_DRAFT_BYTES
+                || serde_json::from_str::<serde_json::Value>(&text).is_err()
+            {
+                return Ok(None);
+            }
+            Ok(Some(text))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Could not read recovery draft: {error}")),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMetadata {
+    exists: bool,
+    is_file: bool,
+    size_bytes: Option<u64>,
+    modified_ms: Option<u64>,
+}
+
+fn inspect_file_sync(path: &str) -> FileMetadata {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            return FileMetadata {
+                exists: false,
+                is_file: false,
+                size_bytes: None,
+                modified_ms: None,
+            };
+        }
+    };
+    let is_file = metadata.is_file();
+    let size_bytes = if is_file { Some(metadata.len()) } else { None };
+    let modified_ms = if is_file {
+        metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+    } else {
+        None
+    };
+    FileMetadata {
+        exists: true,
+        is_file,
+        size_bytes,
+        modified_ms,
+    }
+}
+
+#[tauri::command]
+async fn inspect_file(path: String) -> FileMetadata {
+    tauri::async_runtime::spawn_blocking(move || inspect_file_sync(&path))
+        .await
+        .unwrap_or(FileMetadata {
+            exists: false,
+            is_file: false,
+            size_bytes: None,
+            modified_ms: None,
+        })
+}
+
+#[tauri::command]
+async fn save_pdf_export(path: String, pdf: String) -> Result<(), String> {
+    if !path.to_lowercase().ends_with(".pdf") {
+        return Err("PDF export path must end with .pdf".to_string());
+    }
+    if pdf.len() > 50 * 1024 * 1024 {
+        return Err("PDF export is too large to save.".to_string());
+    }
+    if !pdf.starts_with("%PDF-") {
+        return Err("Invalid PDF export data.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        sheet_engine_cli::write_file_atomic(&path, pdf.as_bytes()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn clear_recovery_draft(app: tauri::AppHandle) -> Result<(), String> {
+    let path = recovery_draft_path(&app)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not clear recovery draft: {error}")),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -348,7 +524,12 @@ pub fn run() {
             save_workbook,
             generate_sql_from_prompt,
             ask_ai_assistant,
-            answer_from_result
+            answer_from_result,
+            save_recovery_draft,
+            load_recovery_draft,
+            clear_recovery_draft,
+            inspect_file,
+            save_pdf_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

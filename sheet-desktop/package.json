@@ -2,10 +2,12 @@
   "name": "sheet-desktop",
   "private": true,
   "version": "0.1.0",
+  "description": "Local-first spreadsheet and SQL dataset desktop app",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "node --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

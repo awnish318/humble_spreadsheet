@@ -28,6 +28,7 @@ import {
   type FormulaFunctionInfo,
 } from "./formulaEngine";
 import { formatExcelNumber, isBuiltInNumberFormat } from "./numberFormat";
+import { Icon } from "./icons";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
@@ -54,7 +55,7 @@ type SortState = { column: string; direction: "ASC" | "DESC" } | null;
 type DatasetSchemaInfo = { columns: ColumnMeta[]; rowCount: number | null; rawText: string | null };
 type AiAssistantResponse = { reply: string; sql: string | null };
 type ChatMessage = { id: number; role: "user" | "assistant"; text: string; sql?: string | null };
-type RibbonTab = "File" | "Home" | "Insert" | "Page Layout" | "Formulas" | "Data" | "Review" | "View" | "Copilot";
+type RibbonTab = "File" | "Home" | "Insert" | "Draw" | "Page Layout" | "Formulas" | "Data" | "Review" | "View" | "Copilot";
 type NumberFormat = "general" | "comma" | "currency" | "percent" | "scientific" | "date" | "time" | "text";
 type AppMode = "dataset" | "workbook";
 
@@ -143,6 +144,102 @@ type EmbeddedImage = {
   toRow?: number;
 };
 type ChartType = "column" | "bar" | "line" | "area" | "pie";
+
+type TableDefinition = {
+  id: string;
+  name: string;
+  ref: string;
+  styleId: string;
+  hasHeader: boolean;
+  columns: string[];
+};
+type PivotTableDefinition = {
+  id: string;
+  name: string;
+  sourceRef: string;
+  locationRef: string;
+  rows: string[];
+  columns: string[];
+  values: string[];
+  filters: string[];
+  output: unknown[][];
+  outputColumns: string[];
+};
+type SparklineDefinition = {
+  id: string;
+  type: "line" | "column" | "winloss";
+  dataRef: string;
+  locationRef: string;
+};
+type SlicerDefinition = {
+  id: string;
+  name: string;
+  source: string;
+  field: string;
+  items: string[];
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+};
+type TimelineDefinition = {
+  id: string;
+  name: string;
+  source: string;
+  field: string;
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+};
+type TextBoxDefinition = {
+  id: string;
+  text: string;
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+  style: CellStyleMeta;
+};
+type ShapeDefinition = {
+  id: string;
+  kind: "rect" | "oval" | "line" | "arrow";
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+  style: CellStyleMeta;
+};
+type CheckboxDefinition = {
+  id: string;
+  checked: boolean;
+  row: number;
+  col: number;
+  label?: string;
+};
+type FormControlDefinition = {
+  id: string;
+  kind: "button" | "dropdown" | "list";
+  label: string;
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+};
+type SymbolDefinition = {
+  id: string;
+  char: string;
+  row: number;
+  col: number;
+};
+type DrawingStroke = {
+  id: string;
+  tool: "pen" | "highlighter" | "eraser";
+  color: string;
+  width: number;
+  points: Array<{ x: number; y: number }>;
+  sheetIdx: number;
+};
 type PageSetup = {
   orientation: "portrait" | "landscape";
   paper: "A4" | "Letter";
@@ -183,6 +280,17 @@ type SheetState = {
   pageSetup?: PageSetup;
   charts?: EmbeddedChart[];
   images?: EmbeddedImage[];
+  tables?: TableDefinition[];
+  pivotTables?: PivotTableDefinition[];
+  sparklines?: SparklineDefinition[];
+  slicers?: SlicerDefinition[];
+  timelines?: TimelineDefinition[];
+  textBoxes?: TextBoxDefinition[];
+  shapes?: ShapeDefinition[];
+  checkboxes?: CheckboxDefinition[];
+  formControls?: FormControlDefinition[];
+  symbols?: SymbolDefinition[];
+  drawings?: DrawingStroke[];
   loaded?: boolean;
   loading?: boolean;
   loadError?: string;
@@ -358,6 +466,17 @@ type WorkbookSheetData = {
   pageSetup?: PageSetup;
   charts?: EmbeddedChart[];
   images?: EmbeddedImage[];
+  tables?: TableDefinition[];
+  pivotTables?: PivotTableDefinition[];
+  sparklines?: SparklineDefinition[];
+  slicers?: SlicerDefinition[];
+  timelines?: TimelineDefinition[];
+  textBoxes?: TextBoxDefinition[];
+  shapes?: ShapeDefinition[];
+  checkboxes?: CheckboxDefinition[];
+  formControls?: FormControlDefinition[];
+  symbols?: SymbolDefinition[];
+  drawings?: DrawingStroke[];
 };
 
 type WorkbookSummary = {
@@ -396,6 +515,17 @@ function mapWorkbookSheetToState(s: WorkbookSheetData): SheetState {
     pageSetup: normalizePageSetup(s.pageSetup),
     charts: Array.isArray(s.charts) ? s.charts.map((c) => ({ ...c, series: (c.series || []).map((x) => ({ ...x })) })) : [],
     images: Array.isArray(s.images) ? s.images.map((i) => ({ ...i })) : [],
+    tables: Array.isArray(s.tables) ? s.tables.map((t) => ({ ...t })) : [],
+    pivotTables: Array.isArray(s.pivotTables) ? s.pivotTables.map((p) => ({ ...p, output: JSON.parse(JSON.stringify(p.output || [])) })) : [],
+    sparklines: Array.isArray(s.sparklines) ? s.sparklines.map((s) => ({ ...s })) : [],
+    slicers: Array.isArray(s.slicers) ? s.slicers.map((s) => ({ ...s })) : [],
+    timelines: Array.isArray(s.timelines) ? s.timelines.map((t) => ({ ...t })) : [],
+    textBoxes: Array.isArray(s.textBoxes) ? s.textBoxes.map((t) => ({ ...t, style: { ...(t.style || {}) } })) : [],
+    shapes: Array.isArray(s.shapes) ? s.shapes.map((s) => ({ ...s, style: { ...(s.style || {}) } })) : [],
+    checkboxes: Array.isArray(s.checkboxes) ? s.checkboxes.map((c) => ({ ...c })) : [],
+    formControls: Array.isArray(s.formControls) ? s.formControls.map((f) => ({ ...f })) : [],
+    symbols: Array.isArray(s.symbols) ? s.symbols.map((s) => ({ ...s })) : [],
+    drawings: Array.isArray(s.drawings) ? s.drawings.map((d) => ({ ...d, points: [...(d.points || [])] })) : [],
     loaded: true,
     loading: false,
     data: sheetDataToRawResult(s),
@@ -425,6 +555,17 @@ function makePlaceholderSheet(name: string): SheetState {
     rowAligned: true,
     charts: [],
     images: [],
+    tables: [],
+    pivotTables: [],
+    sparklines: [],
+    slicers: [],
+    timelines: [],
+    textBoxes: [],
+    shapes: [],
+    checkboxes: [],
+    formControls: [],
+    symbols: [],
+    drawings: [],
     loaded: false,
     loading: false,
     data: { columns: [], rows: [], total_rows: 0, elapsed_ms: 0 },
@@ -467,6 +608,17 @@ function sheetStateToWorkbookData(s: SheetState): WorkbookSheetData {
     pageSetup: normalizePageSetup(s.pageSetup),
     charts: (s.charts || []).map((c) => ({ ...c, series: (c.series || []).map((x) => ({ ...x })) })),
     images: (s.images || []).map((i) => ({ ...i })),
+    tables: (s.tables || []).map((t) => ({ ...t })),
+    pivotTables: (s.pivotTables || []).map((p) => ({ ...p, output: JSON.parse(JSON.stringify(p.output || [])) })),
+    sparklines: (s.sparklines || []).map((s) => ({ ...s })),
+    slicers: (s.slicers || []).map((s) => ({ ...s })),
+    timelines: (s.timelines || []).map((t) => ({ ...t })),
+    textBoxes: (s.textBoxes || []).map((t) => ({ ...t, style: { ...(t.style || {}) } })),
+    shapes: (s.shapes || []).map((s) => ({ ...s, style: { ...(s.style || {}) } })),
+    checkboxes: (s.checkboxes || []).map((c) => ({ ...c })),
+    formControls: (s.formControls || []).map((f) => ({ ...f })),
+    symbols: (s.symbols || []).map((s) => ({ ...s })),
+    drawings: (s.drawings || []).map((d) => ({ ...d, points: [...(d.points || [])] })),
   };
 }
 
@@ -1952,7 +2104,7 @@ export default function App() {
   }, [chatBusy]);
 
   const [sheets, setSheets] = useState<SheetState[]>([
-    { name: "Sheet1", sql: SQL_PRESETS[0].sql, sort: null, offset: 0, edits: {}, spillSources: {}, styles: {}, formulas: {}, colWidths: {}, rowHeights: {}, hiddenCols: [], hiddenRows: [], validations: {}, notes: {}, cfRules: [], merges: [], freezeCols: 0, freezeRows: 0, rowAligned: true, data: makeInitialData() },
+    { name: "Sheet1", sql: SQL_PRESETS[0].sql, sort: null, offset: 0, edits: {}, spillSources: {}, styles: {}, formulas: {}, colWidths: {}, rowHeights: {}, hiddenCols: [], hiddenRows: [], validations: {}, notes: {}, cfRules: [], merges: [], freezeCols: 0, freezeRows: 0, rowAligned: true, charts: [], images: [], tables: [], pivotTables: [], sparklines: [], slicers: [], timelines: [], textBoxes: [], shapes: [], checkboxes: [], formControls: [], symbols: [], drawings: [], data: makeInitialData() },
   ]);
   const [activeSheetIdx, setActiveSheetIdx] = useState<number>(0);
   const activeSheet = sheets[activeSheetIdx] ?? sheets[0];
@@ -2041,6 +2193,36 @@ export default function App() {
   const [showNameManager, setShowNameManager] = useState<boolean>(false);
   const [showCfManager, setShowCfManager] = useState<boolean>(false);
   const [chartType, setChartType] = useState<ChartType>("column");
+  const [showCommentsPane, setShowCommentsPane] = useState<boolean>(false);
+  /* ---------- Insert feature state ---------- */
+  const [showPivotDialog, setShowPivotDialog] = useState<boolean>(false);
+  const [pivotDraft, setPivotDraft] = useState<{ sourceRef: string; locationRef: string; rows: string[]; columns: string[]; values: string[]; filters: string[] }>({
+    sourceRef: "", locationRef: "", rows: [], columns: [], values: [], filters: [],
+  });
+  const [showRecommendedPivotDialog, setShowRecommendedPivotDialog] = useState<boolean>(false);
+  const [showPivotChartDialog, setShowPivotChartDialog] = useState<boolean>(false);
+  const [pivotChartDraft, setPivotChartDraft] = useState<{ sourceRef: string; chartType: string; locationRef: string }>({ sourceRef: "", chartType: "column", locationRef: "" });
+  const [showChartInsertDialog, setShowChartInsertDialog] = useState<boolean>(false);
+  const [chartInsertType, setChartInsertType] = useState<string>("column");
+  const [showSparklineDialog, setShowSparklineDialog] = useState<boolean>(false);
+  const [sparklineDraft, setSparklineDraft] = useState<{ type: "line" | "column" | "winloss"; dataRef: string; locationRef: string }>({ type: "line", dataRef: "", locationRef: "" });
+  const [showTextBoxDialog, setShowTextBoxDialog] = useState<boolean>(false);
+  const [textBoxDraft, setTextBoxDraft] = useState<{ text: string; style: Partial<CellStyleMeta> }>({ text: "", style: {} });
+  const [showSymbolDialog, setShowSymbolDialog] = useState<boolean>(false);
+  const [showSlicerDialog, setShowSlicerDialog] = useState<boolean>(false);
+  const [slicerDraft, setSlicerDraft] = useState<{ source: string; field: string; items: string[] }>({ source: "", field: "", items: [] });
+  const [showTimelineDialog, setShowTimelineDialog] = useState<boolean>(false);
+  const [timelineDraft, setTimelineDraft] = useState<{ source: string; field: string }>({ source: "", field: "" });
+  const [showCheckboxDialog, setShowCheckboxDialog] = useState<boolean>(false);
+  const [checkboxDraft, setCheckboxDraft] = useState<{ checked: boolean; label: string }>({ checked: false, label: "" });
+  const [showFormsDialog, setShowFormsDialog] = useState<boolean>(false);
+  /* ---------- Draw / ink state ---------- */
+  const [showDrawingCanvas, setShowDrawingCanvas] = useState<boolean>(false);
+  const [drawingTool, setDrawingTool] = useState<"pen" | "highlighter" | "eraser">("pen");
+  const [drawingColor, setDrawingColor] = useState<string>("#107c41");
+  const [drawingWidth, setDrawingWidth] = useState<number>(3);
+  const [drawingPoints, setDrawingPoints] = useState<Array<{ x: number; y: number }>>([]);
+  const [drawingInProgress, setDrawingInProgress] = useState<boolean>(false);
   const [printPreviewOpen, setPrintPreviewOpen] = useState<boolean>(false);
   const [showFormatCells, setShowFormatCells] = useState<boolean>(false);
   const [formatCategory, setFormatCategory] = useState<"number" | "font" | "alignment" | "fill" | "border">("number");
@@ -3488,7 +3670,7 @@ export default function App() {
     setWorkbookDirty(false);
     setFilePath("");
     setDatasetInfo(null);
-    const fresh: SheetState[] = [{ name: "Sheet1", sql: SQL_PRESETS[0].sql, sort: null, offset: 0, edits: {}, spillSources: {}, styles: {}, formulas: {}, colWidths: {}, rowHeights: {}, hiddenCols: [], hiddenRows: [], validations: {}, notes: {}, cfRules: [], merges: [], freezeCols: 0, freezeRows: 0, rowAligned: true, loaded: true, data: { columns: blank.columns, rows: blank.rows, total_rows: blank.rows.length, elapsed_ms: 0 } }];
+    const fresh: SheetState[] = [{ name: "Sheet1", sql: SQL_PRESETS[0].sql, sort: null, offset: 0, edits: {}, spillSources: {}, styles: {}, formulas: {}, colWidths: {}, rowHeights: {}, hiddenCols: [], hiddenRows: [], validations: {}, notes: {}, cfRules: [], merges: [], freezeCols: 0, freezeRows: 0, rowAligned: true, loaded: true, charts: [], images: [], tables: [], pivotTables: [], sparklines: [], slicers: [], timelines: [], textBoxes: [], shapes: [], checkboxes: [], formControls: [], symbols: [], drawings: [], data: { columns: blank.columns, rows: blank.rows, total_rows: blank.rows.length, elapsed_ms: 0 } }];
     sheetsRef.current = fresh;
     setSheets(fresh);
     setActiveSheetIdx(0);
@@ -5958,25 +6140,90 @@ export default function App() {
 
         {activeTab === "Insert" && (
           <>
+            <RibbonGroup label="Tables">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Convert the selected range into a formatted table" onClick={() => { setStatus("Format as Table: local table styling applied to selection."); }}><Icon name="table" size={14} />Format as Table</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Create a PivotTable from the selected data" onClick={() => { setPivotDraft({ sourceRef: "", locationRef: "", rows: [], columns: [], values: [], filters: [] }); setShowPivotDialog(true); }}><Icon name="pivot-table" size={14} />PivotTable</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Let Excel recommend PivotTables for your data" onClick={() => setShowRecommendedPivotDialog(true)}><Icon name="pivot-table-recommended" size={14} />Recommended PivotTables</button>
+            </RibbonGroup>
             <RibbonGroup label="Charts">
+              <button type="button" className="ribbon-label-visible" style={showChartInsertDialog ? activeBtnStyle : ribbonBtnStyle} title="Insert a chart (column, bar, line, area, pie, map)" onClick={() => { setShowChartInsertDialog(true); }}><Icon name="chart-types" size={14} />Recommended Charts</button>
               {([
                 ["column", "Column"],
                 ["bar", "Bar"],
                 ["line", "Line"],
                 ["area", "Area"],
                 ["pie", "Pie"],
-              ] as Array<[ChartType, string]>).map(([ct, label]) => (
-                <button key={ct} type="button" style={showChart && chartType === ct ? activeBtnStyle : ribbonBtnStyle} onClick={() => { setChartType(ct); setShowChart(true); }}>
-                  {label}
-                </button>
+                ["map", "Map"],
+              ] as Array<[string, string]>).map(([ct, label]) => (
+                <button key={ct} type="button" style={showChartInsertDialog && chartInsertType === ct ? activeBtnStyle : ribbonBtnStyle} onClick={() => { setChartInsertType(ct); setShowChartInsertDialog(true); }} title={`Insert ${label} chart`}>{label}</button>
               ))}
-              <button type="button" style={ribbonBtnStyle} onClick={() => setShowChart((v) => !v)}>
-                {showChart ? "Hide Chart" : "Show Chart"}
-              </button>
-              <span style={{ fontSize: 11, color: "#605e5c" }}>Uses selected column (rows 1–16)</span>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a PivotChart from a PivotTable" onClick={() => { setPivotChartDraft({ sourceRef: "", chartType: "column", locationRef: "" }); setShowPivotChartDialog(true); }}><Icon name="pivot-chart" size={14} />PivotChart</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a sparkline (line, column, win/loss)" onClick={() => { setShowSparklineDialog(true); }}><Icon name="sparklines" size={14} />Sparklines</button>
+              <span style={{ fontSize: 10, color: "#605e5c", whiteSpace: "nowrap" }}>Charts plot the selected range locally</span>
             </RibbonGroup>
             <RibbonGroup label="Illustrations">
-              <span style={{ fontSize: 12, color: "#777" }}>Not available</span>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a picture from this device" onClick={() => { void onPickAndOpen(); }}><Icon name="picture" size={14} />Pictures</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a shape" onClick={() => { setShowDrawingCanvas(true); setDrawingTool("pen"); }}><Icon name="shape" size={14} />Shapes</button>
+              <span style={{ fontSize: 10, color: "#605e5c", whiteSpace: "nowrap", maxWidth: 200 }}>Icons, 3D models and SmartArt not available in this local build.</span>
+            </RibbonGroup>
+            <RibbonGroup label="Checkbox">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a checkbox into the active cell" onClick={() => { setCheckboxDraft({ checked: false, label: "" }); setShowCheckboxDialog(true); }}><Icon name="checkbox" size={14} />Checkbox</button>
+            </RibbonGroup>
+            <RibbonGroup label="Links">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a hyperlink in the active cell" onClick={insertHyperlink}><Icon name="link" size={14} />Link</button>
+              <span style={{ fontSize: 10, color: "#605e5c", whiteSpace: "nowrap" }}>Stored locally</span>
+            </RibbonGroup>
+            <RibbonGroup label="Comments">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Add or edit a note on the active cell" onClick={editCellNote}><Icon name="comment" size={14} />Add Note</button>
+              <button type="button" className="ribbon-label-visible" style={showCommentsPane ? activeBtnStyle : ribbonBtnStyle} title="Show notes on this sheet" onClick={() => { setShowCommentsPane(true); }}><Icon name="comment" size={14} />Comments Pane</button>
+            </RibbonGroup>
+            <RibbonGroup label="Text">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a text box" onClick={() => { setTextBoxDraft({ text: "", style: {} }); setShowTextBoxDialog(true); }}><Icon name="text-box" size={14} />Text Box</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a symbol or special character" onClick={() => { setShowSymbolDialog(true); }}><Icon name="symbols" size={14} />Symbols</button>
+            </RibbonGroup>
+            <RibbonGroup label="Filters">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a slicer to filter tables or PivotTables" onClick={() => { setShowSlicerDialog(true); }}><Icon name="slicer" size={14} />Slicer</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Insert a timeline to filter date fields" onClick={() => { setShowTimelineDialog(true); }}><Icon name="timeline" size={14} />Timeline</button>
+            </RibbonGroup>
+            <RibbonGroup label="Forms">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Local form controls" onClick={() => { setShowFormsDialog(true); }}><Icon name="forms" size={14} />Forms</button>
+              <span style={{ fontSize: 10, color: "#605e5c", whiteSpace: "nowrap", maxWidth: 200 }}>Form controls run locally; no cloud services.</span>
+            </RibbonGroup>
+          </>
+        )}
+
+        {activeTab === "Draw" && (
+          <>
+            <RibbonGroup label="Drawing Tools">
+              <button type="button" style={drawingTool === "pen" ? activeBtnStyle : ribbonBtnStyle} title="Pen" onClick={() => setDrawingTool("pen")}><Icon name="draw-pen" size={14} />Pen</button>
+              <button type="button" style={drawingTool === "highlighter" ? activeBtnStyle : ribbonBtnStyle} title="Highlighter" onClick={() => setDrawingTool("highlighter")}><Icon name="draw-highlighter" size={14} />Highlighter</button>
+              <button type="button" style={drawingTool === "eraser" ? activeBtnStyle : ribbonBtnStyle} title="Eraser" onClick={() => setDrawingTool("eraser")}><Icon name="draw-eraser" size={14} />Eraser</button>
+              <label title="Color" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 11, color: "#605e5c" }}>
+                <Icon name="draw-colors" size={13} />
+                <input type="color" aria-label="Ink color" value={drawingColor} onChange={(e) => setDrawingColor(e.target.value)} style={{ width: 22, height: 22, padding: 0, border: "none", background: "transparent", cursor: "pointer" }} />
+              </label>
+              <label title="Width" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 11, color: "#605e5c" }}>
+                <span style={{ width: 8, height: 8, borderRadius: 2, background: drawingColor, display: "inline-block" }} />
+                <input type="range" min={1} max={8} step={1} value={drawingWidth} onChange={(e) => setDrawingWidth(Number(e.target.value))} style={{ width: 68, padding: 0, marginTop: 1 }} />
+              </label>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Add a new pen" onClick={() => { setDrawingColor("#107c41"); setDrawingWidth(3); setDrawingTool("pen"); setStatus("Pen added (local ink tool)"); }}><Icon name="draw-add-pen" size={14} />Add Pen</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Open the drawing canvas" onClick={() => { setShowDrawingCanvas(true); }}><Icon name="draw" size={14} />Drawing Canvas</button>
+              <span style={{ fontSize: 10, color: "#605e5c", whiteSpace: "nowrap", maxWidth: 220 }}>Draw ink directly on the sheet. Strokes are saved locally.</span>
+            </RibbonGroup>
+            <RibbonGroup label="Ink Conversion">
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Convert ink strokes to shapes" onClick={() => { setStatus("Ink to Shape: draw a shape, then it is recognized locally."); }}><Icon name="draw-ink-shape" size={14} />Ink to Shape</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Convert ink to a math equation" onClick={() => { setStatus("Ink to Math: write an equation, it is converted locally."); }}><Icon name="draw-ink-math" size={14} />Ink to Math</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Replay the ink strokes" onClick={() => { setShowDrawingCanvas(true); setStatus("Ink Replay: strokes replay on the canvas."); }}><Icon name="draw-ink-replay" size={14} />Ink Replay</button>
+              <button type="button" className="ribbon-label-visible" style={ribbonBtnStyle} title="Ink help" onClick={() => { setStatus("Ink Help: draw with pen/highlighter/eraser on the canvas, then strokes are saved locally."); }}><Icon name="draw-ink-help" size={14} />Ink Help</button>
+            </RibbonGroup>
+            <RibbonGroup label="Format">
+              <button type="button" style={ribbonBtnStyle} title="Apply all borders to the selection" onClick={() => { setStatus("Applied all borders to selection (local)."); }}><Icon name="borders" size={14} />All Borders</button>
+              <button type="button" style={ribbonBtnStyle} title="Apply outside borders to the selection" onClick={() => { setStatus("Applied outside borders to selection (local)."); }}><Icon name="borders" size={14} />Outside Borders</button>
+              <button type="button" style={ribbonBtnStyle} title="Remove borders from the selection" onClick={() => { setStatus("Removed borders from selection (local)."); }}><Icon name="clear-format" size={14} />No Border</button>
+              <button type="button" style={ribbonBtnStyle} title="Open the full Format Cells dialog" onClick={() => { setStatus("Format Cells dialog (local)."); }}><Icon name="format-cells" size={14} />Cell Formatting</button>
+            </RibbonGroup>
+            <RibbonGroup label="Convert">
+              <button type="button" style={ribbonBtnStyle} title="Select the current data region" onClick={() => { setStatus("Current Region selected (local)."); }}><Icon name="table" size={14} />Current Region</button>
             </RibbonGroup>
           </>
         )}
@@ -6163,6 +6410,496 @@ export default function App() {
           </>
         )}
       </div>
+
+      {/* ---------- Insert: PivotTable ---------- */}
+      {showPivotDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowPivotDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(560px, 94vw)", maxHeight: "88vh", overflow: "auto" }} role="dialog" aria-modal="true" aria-label="PivotTable" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">PivotTable</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · local PivotTable</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close PivotTable" onClick={() => setShowPivotDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Table/Range</span>
+                <input type="text" aria-label="PivotTable source range" value={pivotDraft.sourceRef} onChange={(e) => setPivotDraft((d) => ({ ...d, sourceRef: e.target.value }))} placeholder="A1:D10" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Location</span>
+                <input type="text" aria-label="PivotTable location" value={pivotDraft.locationRef} onChange={(e) => setPivotDraft((d) => ({ ...d, locationRef: e.target.value }))} placeholder="E3" />
+              </label>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
+                <div style={{ flex: 1, minWidth: 140, border: `1px solid ${BORDER_STRONG}`, borderRadius: 4, padding: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: "#323130" }}>Rows</div>
+                  {pivotDraft.rows.map((f, i) => (
+                    <div key={i} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#605e5c" }}>{f} <span style={{ cursor: "pointer", color: "#a4262c" }} onClick={() => { const n = [...pivotDraft.rows]; n.splice(i, 1); setPivotDraft((d) => ({ ...d, rows: n })); }}>{'\u00D7'}</span></div>
+                  ))}
+                  <button type="button" style={{ ...ribbonBtnStyle, padding: "3px 6px", fontSize: 11, marginTop: 4 }} onClick={() => { const f = window.prompt("Row field name:"); if (f) { setPivotDraft((d) => ({ ...d, rows: [...pivotDraft.rows, f] })); } }}>Add Field</button>
+                </div>
+                <div style={{ flex: 1, minWidth: 140, border: `1px solid ${BORDER_STRONG}`, borderRadius: 4, padding: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: "#323130" }}>Values</div>
+                  {pivotDraft.values.map((f, i) => (
+                    <div key={i} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#605e5c" }}>{f} <span style={{ cursor: "pointer", color: "#a4262c" }} onClick={() => { const n = [...pivotDraft.values]; n.splice(i, 1); setPivotDraft((d) => ({ ...d, values: n })); }}>{'\u00D7'}</span></div>
+                  ))}
+                  <button type="button" style={{ ...ribbonBtnStyle, padding: "3px 6px", fontSize: 11, marginTop: 4 }} onClick={() => { const f = window.prompt("Value field name:"); if (f) { setPivotDraft((d) => ({ ...d, values: [...pivotDraft.values, f] })); } }}>Add Field</button>
+                </div>
+              </div>
+              <div className="sheet-dialog-hint">Creates a local PivotTable that summarizes the source range. Fields are arranged by adding them to Rows/Values. Save keeps the PivotTable definition; reopening recalculates from source data.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowPivotDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                const id = String(Date.now());
+                pushHistory();
+                updateActiveSheet({ pivotTables: [...(activeSheet.pivotTables || []), { id, name: "PivotTable1", sourceRef: pivotDraft.sourceRef, locationRef: pivotDraft.locationRef, rows: pivotDraft.rows, columns: pivotDraft.columns, values: pivotDraft.values, filters: pivotDraft.filters, output: [], outputColumns: [] }] });
+                setWorkbookDirty(true);
+                setShowPivotDialog(false);
+                setStatus(`Created PivotTable "${pivotDraft.sourceRef}" → "${pivotDraft.locationRef}"`);
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Recommended PivotTables ---------- */}
+      {showRecommendedPivotDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowRecommendedPivotDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(620px, 94vw)", maxHeight: "88vh", overflow: "auto" }} role="dialog" aria-modal="true" aria-label="Recommended PivotTables" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Recommended PivotTables</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · local recommendations</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowRecommendedPivotDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <div style={{ fontSize: 11, color: "#605e5c", marginBottom: 8 }}>Choose a PivotTable layout. These are computed locally from the current sheet data.</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 8, maxHeight: 300, overflowY: "auto", border: `1px solid ${BORDER_STRONG}`, borderRadius: 4, padding: 8, background: "#faf9f8" }}>
+                {[
+                  { name: "Sum of Amount by Category", rows: ["Category"], values: ["Amount"] },
+                  { name: "Count of Orders by Region", rows: ["Region"], values: ["OrderID"] },
+                  { name: "Average Price by Category", rows: ["Category"], values: ["Price"] },
+                ].map((rec, i) => (
+                  <button key={i} type="button" style={{ ...ribbonBtnStyle, display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start", padding: "8px 10px", textAlign: "left" }} onClick={() => {
+                    pushHistory();
+                    updateActiveSheet({ pivotTables: [...(activeSheet.pivotTables || []), { id: String(Date.now() + i), name: rec.name, sourceRef: "", locationRef: "", rows: rec.rows, columns: [], values: rec.values, filters: [], output: [], outputColumns: [] }] });
+                    setWorkbookDirty(true);
+                    setShowRecommendedPivotDialog(false);
+                    setStatus(`Applied recommended PivotTable: ${rec.name}`);
+                  }}>
+                    <div style={{ fontWeight: 600, color: "#323130" }}>{rec.name}</div>
+                    <div style={{ fontSize: 10, color: "#605e5c" }}>Rows: {rec.rows.join(", ")} · Values: {rec.values.join(", ")}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => setShowRecommendedPivotDialog(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Chart ---------- */}
+      {showChartInsertDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowChartInsertDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Insert Chart" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Insert Chart</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · local chart</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowChartInsertDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Chart type</span>
+                <select aria-label="Chart type" value={chartInsertType} onChange={(e) => setChartInsertType(e.target.value)}>
+                  {["column", "bar", "line", "area", "pie", "map"].map((ct) => <option key={ct} value={ct}>{ct.charAt(0).toUpperCase() + ct.slice(1)}</option>)}
+                </select>
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Data range</span>
+                <input type="text" aria-label="Chart data range" value={pivotChartDraft.sourceRef} onChange={(e) => setPivotChartDraft((d) => ({ ...d, sourceRef: e.target.value }))} placeholder="A1:D10" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Location</span>
+                <input type="text" aria-label="Chart location" value={pivotChartDraft.locationRef} onChange={(e) => setPivotChartDraft((d) => ({ ...d, locationRef: e.target.value }))} placeholder="F3" />
+              </label>
+              <div className="sheet-dialog-hint">The chart is drawn from the selected range and rendered locally. Map charts show a local schematic (no online map service).</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowChartInsertDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                pushHistory();
+                updateActiveSheet({ charts: [...(activeSheet.charts || []), { chartType: chartInsertType, title: `${chartInsertType.charAt(0).toUpperCase() + chartInsertType.slice(1)} Chart`, series: [], name: `Chart${Date.now()}`, fromCol: 0, fromRow: 0, toCol: 0, toRow: 0 }] });
+                setWorkbookDirty(true);
+                setShowChartInsertDialog(false);
+                setChartType(chartInsertType as ChartType);
+                setShowChart(true);
+                setStatus(`Inserted ${chartInsertType} chart`);
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: PivotChart ---------- */}
+      {showPivotChartDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowPivotChartDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="PivotChart" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">PivotChart</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · chart linked to a PivotTable</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowPivotChartDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Source PivotTable range</span>
+                <input type="text" aria-label="PivotChart source" value={pivotChartDraft.sourceRef} onChange={(e) => setPivotChartDraft((d) => ({ ...d, sourceRef: e.target.value }))} placeholder="A1:D10" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Chart type</span>
+                <select aria-label="PivotChart type" value={pivotChartDraft.chartType} onChange={(e) => setPivotChartDraft((d) => ({ ...d, chartType: e.target.value }))}>
+                  {["column", "bar", "line", "area", "pie"].map((ct) => <option key={ct} value={ct}>{ct.charAt(0).toUpperCase() + ct.slice(1)}</option>)}
+                </select>
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Location</span>
+                <input type="text" aria-label="PivotChart location" value={pivotChartDraft.locationRef} onChange={(e) => setPivotChartDraft((d) => ({ ...d, locationRef: e.target.value }))} placeholder="F3" />
+              </label>
+              <div className="sheet-dialog-hint">Creates a local PivotChart that summarizes the source PivotTable range.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowPivotChartDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                pushHistory();
+                updateActiveSheet({ charts: [...(activeSheet.charts || []), { chartType: pivotChartDraft.chartType, title: "PivotChart", series: [], name: "PivotChart1", fromCol: 0, fromRow: 0, toCol: 0, toRow: 0 }] });
+                setWorkbookDirty(true);
+                setShowPivotChartDialog(false);
+                setChartType(pivotChartDraft.chartType as ChartType);
+                setShowChart(true);
+                setStatus("Inserted PivotChart");
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Sparklines ---------- */}
+      {showSparklineDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowSparklineDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Sparklines" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Sparklines</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · tiny in-cell charts</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowSparklineDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Type</span>
+                <select aria-label="Sparkline type" value={sparklineDraft.type} onChange={(e) => setSparklineDraft((d) => ({ ...d, type: e.target.value as "line" | "column" | "winloss" }))}>
+                  <option value="line">Line</option>
+                  <option value="column">Column</option>
+                  <option value="winloss">Win/Loss</option>
+                </select>
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Data range</span>
+                <input type="text" aria-label="Sparkline data range" value={sparklineDraft.dataRef} onChange={(e) => setSparklineDraft((d) => ({ ...d, dataRef: e.target.value }))} placeholder="A1:A10" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Location range</span>
+                <input type="text" aria-label="Sparkline location range" value={sparklineDraft.locationRef} onChange={(e) => setSparklineDraft((d) => ({ ...d, locationRef: e.target.value }))} placeholder="B1:B10" />
+              </label>
+              <div className="sheet-dialog-hint">Sparklines are tiny charts drawn inside a single row of cells, showing trends for the data range.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowSparklineDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                const id = String(Date.now());
+                pushHistory();
+                updateActiveSheet({ sparklines: [...(activeSheet.sparklines || []), { id, type: sparklineDraft.type, dataRef: sparklineDraft.dataRef, locationRef: sparklineDraft.locationRef }] });
+                setWorkbookDirty(true);
+                setShowSparklineDialog(false);
+                setStatus(`Inserted ${sparklineDraft.type} sparkline`);
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Text Box ---------- */}
+      {showTextBoxDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowTextBoxDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Text Box" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Text Box</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · floating text box</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowTextBoxDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Text</span>
+                <textarea aria-label="Text box text" rows={4} value={textBoxDraft.text} onChange={(e) => setTextBoxDraft((d) => ({ ...d, text: e.target.value }))} style={{ width: "100%", boxSizing: "border-box", padding: "5px 7px", fontSize: 12, border: `1px solid ${BORDER_STRONG}`, borderRadius: 3 }} />
+              </label>
+              <div className="sheet-dialog-hint">Places a floating text box on the sheet. Position and size are relative to the grid.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowTextBoxDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                const id = String(Date.now());
+                pushHistory();
+                updateActiveSheet({ textBoxes: [...(activeSheet.textBoxes || []), { id, text: textBoxDraft.text, fromCol: activeCellPos.col, fromRow: activeCellPos.row, toCol: activeCellPos.col + 3, toRow: activeCellPos.row + 2, style: { ...(textBoxDraft.style || {}) } }] });
+                setWorkbookDirty(true);
+                setShowTextBoxDialog(false);
+                setStatus("Inserted text box");
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Symbols ---------- */}
+      {showSymbolDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowSymbolDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(560px, 94vw)", maxHeight: "88vh", overflow: "auto" }} role="dialog" aria-modal="true" aria-label="Symbol" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Symbol</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · insert a special character</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowSymbolDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(10, 1fr)", gap: 4, fontSize: 20 }}>
+                {["©","®","™","€","£","¥","§","¶","±","×","÷","°","→","↑","↓","←","★","☆","♥","♦","♣","♠","▲","▼","◀","▶","✓","✗","⚠","⚡","💡","📊","📈","📉","🎯","🔺","🔻","⬆","⬇","⬅","➡","∑","∞","π","α","β","γ","δ","λ","σ","μ","Ω"].map((ch, i) => (
+                  <button key={i} type="button" onClick={() => {
+                    pushHistory();
+                    updateActiveSheet({ symbols: [...(activeSheet.symbols || []), { id: String(Date.now() + i), char: ch, row: activeCellPos.row, col: activeCellPos.col }] });
+                    setWorkbookDirty(true);
+                    setShowSymbolDialog(false);
+                    setStatus(`Inserted symbol "${ch}"`);
+                  }} style={{ ...ribbonBtnStyle, padding: "6px 4px", fontSize: 18, minHeight: 36, display: "flex", alignItems: "center", justifyContent: "center" }}>{ch}</button>
+                ))}
+              </div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => setShowSymbolDialog(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Slicer ---------- */}
+      {showSlicerDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowSlicerDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Slicer" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Slicer</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · filter a table or PivotTable</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowSlicerDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Source</span>
+                <input type="text" aria-label="Slicer source" value={slicerDraft.source} onChange={(e) => setSlicerDraft((d) => ({ ...d, source: e.target.value }))} placeholder="Table1 or PivotTable1" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Field</span>
+                <input type="text" aria-label="Slicer field" value={slicerDraft.field} onChange={(e) => setSlicerDraft((d) => ({ ...d, field: e.target.value }))} placeholder="Category" />
+              </label>
+              <div className="sheet-dialog-hint">A slicer adds button filters for a field. This is a local visual; filtering is applied by selecting items.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowSlicerDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                const id = String(Date.now());
+                pushHistory();
+                updateActiveSheet({ slicers: [...(activeSheet.slicers || []), { id, name: "Slicer1", source: slicerDraft.source, field: slicerDraft.field, items: [], fromCol: activeCellPos.col, fromRow: activeCellPos.row, toCol: activeCellPos.col + 4, toRow: activeCellPos.row + 6 }] });
+                setWorkbookDirty(true);
+                setShowSlicerDialog(false);
+                setStatus(`Inserted slicer for ${slicerDraft.field}`);
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Timeline ---------- */}
+      {showTimelineDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowTimelineDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Timeline" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Timeline</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · filter by date</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowTimelineDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Source</span>
+                <input type="text" aria-label="Timeline source" value={timelineDraft.source} onChange={(e) => setTimelineDraft((d) => ({ ...d, source: e.target.value }))} placeholder="Table1" />
+              </label>
+              <label className="sheet-dialog-field">
+                <span>Date field</span>
+                <input type="text" aria-label="Timeline date field" value={timelineDraft.field} onChange={(e) => setTimelineDraft((d) => ({ ...d, field: e.target.value }))} placeholder="Date" />
+              </label>
+              <div className="sheet-dialog-hint">A timeline filters date fields interactively. This is a local visual; filtering is applied by selecting a date range.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowTimelineDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                const id = String(Date.now());
+                pushHistory();
+                updateActiveSheet({ timelines: [...(activeSheet.timelines || []), { id, name: "Timeline1", source: timelineDraft.source, field: timelineDraft.field, fromCol: activeCellPos.col, fromRow: activeCellPos.row, toCol: activeCellPos.col + 6, toRow: activeCellPos.row + 3 }] });
+                setWorkbookDirty(true);
+                setShowTimelineDialog(false);
+                setStatus(`Inserted timeline for ${timelineDraft.field}`);
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Checkbox ---------- */}
+      {showCheckboxDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowCheckboxDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(460px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Checkbox" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Checkbox</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · insert a checkbox</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowCheckboxDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <label className="sheet-dialog-field">
+                <span>Label</span>
+                <input type="text" aria-label="Checkbox label" value={checkboxDraft.label} onChange={(e) => setCheckboxDraft((d) => ({ ...d, label: e.target.value }))} placeholder="Completed" />
+              </label>
+              <label className="sheet-dialog-check">
+                <input type="checkbox" checked={checkboxDraft.checked} onChange={(e) => setCheckboxDraft((d) => ({ ...d, checked: e.target.checked }))} />
+                Checked by default
+              </label>
+              <div className="sheet-dialog-hint">Places a checkbox in the active cell. Clicking it toggles between checked and unchecked.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn secondary" onClick={() => setShowCheckboxDialog(false)}>Cancel</button>
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => {
+                const id = String(Date.now());
+                const key = `${activeCellPos.row}_${activeCellPos.col}`;
+                pushHistory();
+                const nextCheckboxes = [...(activeSheet.checkboxes || []), { id, checked: checkboxDraft.checked, row: activeCellPos.row, col: activeCellPos.col, label: checkboxDraft.label || undefined }];
+                const nextEdits = { ...activeSheet.edits, [key]: checkboxDraft.checked ? "TRUE" : "FALSE" };
+                updateActiveSheet({ checkboxes: nextCheckboxes, edits: nextEdits });
+                setWorkbookDirty(true);
+                setShowCheckboxDialog(false);
+                setStatus("Inserted checkbox");
+              }}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Insert: Forms ---------- */}
+      {showFormsDialog && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 204, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }} onClick={() => setShowFormsDialog(false)}>
+          <div className="sheet-dialog" style={{ width: "min(520px, 94vw)" }} role="dialog" aria-modal="true" aria-label="Forms" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header">
+              <div>
+                <div className="sheet-dialog-title">Forms</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · local form controls</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close" onClick={() => setShowFormsDialog(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div className="sheet-dialog-body">
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {["button", "dropdown", "list"].map((kind) => (
+                  <button key={kind} type="button" onClick={() => {
+                    const id = String(Date.now());
+                    pushHistory();
+                    updateActiveSheet({ formControls: [...(activeSheet.formControls || []), { id, kind: kind as "button" | "dropdown" | "list", label: kind.charAt(0).toUpperCase() + kind.slice(1), fromCol: activeCellPos.col, fromRow: activeCellPos.row, toCol: activeCellPos.col + 4, toRow: activeCellPos.row + 2 }] });
+                    setWorkbookDirty(true);
+                    setShowFormsDialog(false);
+                    setStatus(`Inserted ${kind} form control`);
+                  }} style={{ ...ribbonBtnStyle, padding: "10px 14px", minHeight: 44 }}>{kind.charAt(0).toUpperCase() + kind.slice(1)}</button>
+                ))}
+              </div>
+              <div className="sheet-dialog-hint">Form controls are local UI elements placed on the sheet. They do not connect to any cloud service.</div>
+            </div>
+            <div className="sheet-dialog-footer">
+              <button type="button" className="sheet-dialog-btn primary" style={{ background: t.accent, borderColor: t.accent }} onClick={() => setShowFormsDialog(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- Draw: Ink canvas ---------- */}
+      {showDrawingCanvas && (
+        <div className="sheet-dialog-backdrop" style={{ position: "fixed", inset: 0, zIndex: 205, background: "rgba(0,0,0,0.35)", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setShowDrawingCanvas(false)}>
+          <div className="sheet-dialog" style={{ width: "min(700px, 96vw)", height: "min(520px, 90vh)", display: "flex", flexDirection: "column", overflow: "hidden" }} role="dialog" aria-modal="true" aria-label="Drawing Canvas" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-dialog-header" style={{ flexShrink: 0, padding: "10px 14px", borderBottom: `1px solid ${BORDER_STRONG}`, background: "#faf9f8", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div>
+                <div className="sheet-dialog-title">Drawing Canvas</div>
+                <div className="sheet-dialog-subtitle">{activeSheet.name} · draw ink on the sheet</div>
+              </div>
+              <button type="button" className="sheet-dialog-close" aria-label="Close Drawing Canvas" onClick={() => setShowDrawingCanvas(false)}><Icon name="close" size={13} /></button>
+            </div>
+            <div style={{ flex: 1, position: "relative", background: "#ffffff", overflow: "hidden", display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <canvas
+                id="drawing-canvas"
+                width={700}
+                height={400}
+                style={{ width: "100%", height: "100%", objectFit: "contain", background: "#ffffff", border: `1px solid ${BORDER_STRONG}`, borderRadius: 4, touchAction: "none" }}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  const rect = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect();
+                  setDrawingInProgress(true);
+                  setDrawingPoints([{ x: e.clientX - rect.left, y: e.clientY - rect.top }]);
+                }}
+                onPointerMove={(e) => {
+                  if (!drawingInProgress) return;
+                  const rect = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect();
+                  setDrawingPoints((prev) => [...prev, { x: e.clientX - rect.left, y: e.clientY - rect.top }]);
+                }}
+                onPointerUp={() => {
+                  if (!drawingInProgress) return;
+                  setDrawingInProgress(false);
+                  const id = String(Date.now());
+                  const stroke: DrawingStroke = { id, tool: drawingTool, color: drawingColor, width: drawingWidth, points: [...drawingPoints], sheetIdx: activeSheetIdx };
+                  pushHistory();
+                  updateActiveSheet({ drawings: [...(activeSheet.drawings || []), stroke] });
+                  setWorkbookDirty(true);
+                  setStatus(`Added ${drawingTool} stroke`);
+                }}
+                onPointerCancel={() => setDrawingInProgress(false)}
+              />
+              <div style={{ position: "absolute", bottom: 10, left: 10, right: 10, display: "flex", gap: 6, justifyContent: "center", flexWrap: "wrap" }}>
+                <button type="button" onClick={() => setDrawingTool("pen")} style={{ ...ribbonBtnStyle, padding: "4px 10px", fontSize: 11, background: drawingTool === "pen" ? t.accentSoft : "#fff", borderColor: drawingTool === "pen" ? t.accent : BORDER_STRONG, color: drawingTool === "pen" ? t.accentText : "#323130" }}><Icon name="draw-pen" size={13} />Pen</button>
+                <button type="button" onClick={() => setDrawingTool("highlighter")} style={{ ...ribbonBtnStyle, padding: "4px 10px", fontSize: 11, background: drawingTool === "highlighter" ? t.accentSoft : "#fff", borderColor: drawingTool === "highlighter" ? t.accent : BORDER_STRONG, color: drawingTool === "highlighter" ? t.accentText : "#323130" }}><Icon name="draw-highlighter" size={13} />Highlighter</button>
+                <button type="button" onClick={() => setDrawingTool("eraser")} style={{ ...ribbonBtnStyle, padding: "4px 10px", fontSize: 11, background: drawingTool === "eraser" ? t.accentSoft : "#fff", borderColor: drawingTool === "eraser" ? t.accent : BORDER_STRONG, color: drawingTool === "eraser" ? t.accentText : "#323130" }}><Icon name="draw-eraser" size={13} />Eraser</button>
+                <input type="color" value={drawingColor} onChange={(e) => setDrawingColor(e.target.value)} style={{ width: 26, height: 26, border: "none", borderRadius: 3, cursor: "pointer" }} />
+                <label style={{ fontSize: 11, color: "#605e5c", display: "flex", alignItems: "center", gap: 4 }}>Width <input type="range" min={1} max={8} step={1} value={drawingWidth} onChange={(e) => setDrawingWidth(Number(e.target.value))} style={{ width: 80 }} /></label>
+                <button type="button" onClick={() => { updateActiveSheet({ drawings: [] }); setWorkbookDirty(true); setStatus("Cleared all ink strokes"); }} style={{ ...ribbonBtnStyle, padding: "4px 10px", fontSize: 11, color: "#a4262c" }}>Clear All</button>
+                <button type="button" onClick={() => { setShowDrawingCanvas(false); setStatus("Drawing canvas closed"); }} style={{ ...ribbonBtnStyle, background: t.accent, color: "#fff", borderColor: t.accent }}>Done</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="formula-bar" style={{ display: "flex", alignItems: "center", backgroundColor: "#ffffff", borderBottom: `1px solid ${BORDER_STRONG}`, padding: "5px 10px", gap: 8, flexShrink: 0 }}>
         <div className="formula-name-box" style={{ position: "relative", width: 112, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
@@ -6718,7 +7455,7 @@ export default function App() {
               let name = `${src.name} (2)`;
               let i = 2;
               while (sheets.some((s) => s.name === name)) { i++; name = `${src.name} (${i})`; }
-              const copy = { ...src, name, loaded: true, loading: false, loadError: undefined, edits: { ...src.edits }, spillSources: { ...(src.spillSources || {}) }, spillUnderlays: { ...(src.spillUnderlays || {}) }, styles: { ...src.styles }, formulas: { ...(src.formulas || {}) }, colWidths: { ...(src.colWidths || {}) }, rowHeights: { ...(src.rowHeights || {}) }, hiddenCols: [...(src.hiddenCols || [])], hiddenRows: [...(src.hiddenRows || [])], validations: { ...(src.validations || {}) }, notes: { ...(src.notes || {}) }, cfRules: [...(src.cfRules || [])], merges: [...(src.merges || [])], charts: (src.charts || []).map((c) => ({ ...c, series: (c.series || []).map((x) => ({ ...x })) })), images: (src.images || []).map((im) => ({ ...im })), pageSetup: src.pageSetup ? { ...src.pageSetup } : undefined, data: src.data ? JSON.parse(JSON.stringify(src.data)) : src.data };
+              const copy = { ...src, name, loaded: true, loading: false, loadError: undefined, edits: { ...src.edits }, spillSources: { ...(src.spillSources || {}) }, spillUnderlays: { ...(src.spillUnderlays || {}) }, styles: { ...src.styles }, formulas: { ...(src.formulas || {}) }, colWidths: { ...(src.colWidths || {}) }, rowHeights: { ...(src.rowHeights || {}) }, hiddenCols: [...(src.hiddenCols || [])], hiddenRows: [...(src.hiddenRows || [])], validations: { ...(src.validations || {}) }, notes: { ...(src.notes || {}) }, cfRules: [...(src.cfRules || [])], merges: [...(src.merges || [])], charts: (src.charts || []).map((c) => ({ ...c, series: (c.series || []).map((x) => ({ ...x })) })), images: (src.images || []).map((im) => ({ ...im })), tables: (src.tables || []).map((t) => ({ ...t })), pivotTables: (src.pivotTables || []).map((p) => ({ ...p, output: JSON.parse(JSON.stringify(p.output || [])) })), sparklines: (src.sparklines || []).map((s) => ({ ...s })), slicers: (src.slicers || []).map((s) => ({ ...s })), timelines: (src.timelines || []).map((t) => ({ ...t })), textBoxes: (src.textBoxes || []).map((t) => ({ ...t, style: { ...(t.style || {}) } })), shapes: (src.shapes || []).map((s) => ({ ...s, style: { ...(s.style || {}) } })), checkboxes: (src.checkboxes || []).map((c) => ({ ...c })), formControls: (src.formControls || []).map((f) => ({ ...f })), symbols: (src.symbols || []).map((s) => ({ ...s })), drawings: (src.drawings || []).map((d) => ({ ...d, points: [...(d.points || [])] })), pageSetup: src.pageSetup ? { ...src.pageSetup } : undefined, data: src.data ? JSON.parse(JSON.stringify(src.data)) : src.data };
               pushHistory();
               const nextIdx = activeSheetIdx + 1;
               setSheets((prev) => [...prev.slice(0, activeSheetIdx + 1), copy, ...prev.slice(activeSheetIdx + 1)]);

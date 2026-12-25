@@ -1,8 +1,8 @@
 [package]
 name = "sheet-desktop"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Local-first spreadsheet and SQL dataset desktop app"
+authors = ["Sheet Desktop contributors"]
 edition = "2024"
 
 [lib]
