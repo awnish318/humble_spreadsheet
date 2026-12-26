@@ -592,6 +592,7 @@ type WorkbookSheetData = {
 type WorkbookSummary = {
   sheets?: Array<string | { name?: string }>;
   namedRanges?: NamedRange[];
+  activeSheetIndex?: number;
 };
 
 function sheetDataToRawResult(s: WorkbookSheetData) {
@@ -2526,6 +2527,7 @@ export default function App() {
   const [activeCellRef, setActiveCellRef] = useState<string>("A1");
   const [activeCellPreview, setActiveCellPreview] = useState<string>("");
   const [cellInput, setCellInput] = useState<string>("");
+  const [formulaFocused, setFormulaFocused] = useState<boolean>(false);
   const [formulaResult, setFormulaResult] = useState<string | null>(null);
   const [functionSuggestions, setFunctionSuggestions] = useState<FormulaFunctionInfo[]>([]);
   const [suggestionIdx, setSuggestionIdx] = useState<number>(0);
@@ -2780,16 +2782,6 @@ export default function App() {
     })();
     sheetLoadPromisesRef.current.set(key, promise);
     return promise;
-  }
-
-  async function prefetchWorkbookSheets(targetPath: string, count: number, session: number) {
-    for (let i = 1; i < count; i++) {
-      if (loadSessionRef.current !== session) return;
-      const existing = sheetsRef.current[i];
-      if (existing?.loaded) continue;
-      await loadSheetAtIndex(targetPath, i, session);
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-    }
   }
 
   async function ensureAllSheetsLoaded(): Promise<SheetState[]> {
@@ -3634,8 +3626,8 @@ export default function App() {
     const ranges = api?.getCellRanges?.() || [];
     if (ranges.length > 0) {
       const range = ranges[0];
-      const startRow = Math.min(range.startRow?.rowIndex ?? activeCellPos.row, range.endRow?.rowIndex ?? activeCellPos.row);
-      const endRow = Math.max(range.startRow?.rowIndex ?? activeCellPos.row, range.endRow?.rowIndex ?? activeCellPos.row);
+      const startRow = Math.min(gridRowIndex(range.startRow) ?? activeCellPos.row, gridRowIndex(range.endRow) ?? activeCellPos.row);
+      const endRow = Math.max(gridRowIndex(range.startRow) ?? activeCellPos.row, gridRowIndex(range.endRow) ?? activeCellPos.row);
       const cols = (range.columns || []).map((c: any) => Number(String(c.getColId()).replace("c_", ""))).filter((n: number) => Number.isFinite(n));
       const colIdxs = (cols.length > 0 ? cols : [activeCellPos.col]).slice().sort((a: number, b: number) => a - b);
       const r1 = Math.min(startRow, endRow);
@@ -4757,9 +4749,10 @@ export default function App() {
     setActiveCellPreview(formula ? formula : formatCellValue(val, meta));
     setNameBoxOpen(false);
     window.setTimeout(() => {
-      gridApiRef.current?.ensureIndexVisible?.(r1);
+      const gridRow = gridIndexForSheetRow(r1);
+      gridApiRef.current?.ensureIndexVisible?.(gridRow);
       gridApiRef.current?.ensureColumnVisible?.(`c_${c1}`);
-      gridApiRef.current?.setFocusedCell?.(r1, `c_${c1}`);
+      gridApiRef.current?.setFocusedCell?.(gridRow, `c_${c1}`);
     }, 0);
     setStatus(sheetName ? `Moved to ${sheetName}!${colIndexToLetter(c1)}${r1 + 1}` : `Moved to ${colIndexToLetter(c1)}${r1 + 1}`);
   }
@@ -5135,6 +5128,7 @@ export default function App() {
     let loadedNamedRanges: NamedRange[] = [];
     let firstCols: ColumnMeta[] = [];
     let firstRowsCount: number | null = null;
+    let initialSheetIdx = 0;
     let lazySheetCount = 0;
 
     if (lower.endsWith(".xlsx") || lower.endsWith(".xlsm") || lower.endsWith(".xls") || lower.endsWith(".ods")) {
@@ -5147,19 +5141,21 @@ export default function App() {
         : [];
       const names = rawNames.map((n) => n.trim()).filter(Boolean);
       const sheetNames = names.length > 0 ? names : ["Sheet1"];
+      const rawActiveIdx = Array.isArray(summary) ? 0 : Number(summary?.activeSheetIndex);
+      initialSheetIdx = Number.isFinite(rawActiveIdx) ? Math.min(sheetNames.length - 1, Math.max(0, Math.floor(rawActiveIdx))) : 0;
       const rawNamed = Array.isArray(summary) ? [] : Array.isArray(summary?.namedRanges) ? summary.namedRanges : [];
       loadedNamedRanges = rawNamed
         .map((n) => ({ name: String(n?.name || "").trim(), refersTo: String(n?.refersTo || "").trim().replace(/^=/, "") }))
         .filter((n) => n.name && n.refersTo);
       lazySheetCount = sheetNames.length;
-      setStatus(`Opening spreadsheet: ${targetPath} — loading "${sheetNames[0]}" (${sheetNames.length} sheet${sheetNames.length === 1 ? "" : "s"})...`);
-      const firstData = await invoke<WorkbookSheetData>("read_workbook_sheet", { path: targetPath, index: 0 });
+      setStatus(`Opening spreadsheet: ${targetPath} — loading "${sheetNames[initialSheetIdx]}" (${sheetNames.length} sheet${sheetNames.length === 1 ? "" : "s"})...`);
+      const firstData = await invoke<WorkbookSheetData>("read_workbook_sheet", { path: targetPath, index: initialSheetIdx });
       if (loadSessionRef.current !== session) return;
       const firstSheet = mapWorkbookSheetToState(firstData);
-      firstSheet.name = sheetNames[0] || firstSheet.name;
-      const list: SheetState[] = [firstSheet, ...sheetNames.slice(1).map((name) => makePlaceholderSheet(name))];
+      firstSheet.name = sheetNames[initialSheetIdx] || firstSheet.name;
+      const list: SheetState[] = sheetNames.map((name, idx) => (idx === initialSheetIdx ? firstSheet : makePlaceholderSheet(name)));
       loadedSheets = recomputeLoadedWorkbookSheets(list, loadedNamedRanges);
-      const first = normalizeResult(loadedSheets[0].data);
+      const first = normalizeResult(loadedSheets[initialSheetIdx].data);
       firstCols = first.columns;
       firstRowsCount = first.totalRows;
     } else {
@@ -5172,7 +5168,7 @@ export default function App() {
     }
 
     sheetsRef.current = loadedSheets;
-    activeSheetIdxRef.current = 0;
+    activeSheetIdxRef.current = initialSheetIdx;
     namedRangesRef.current = loadedNamedRanges;
     setAppMode("workbook");
     setWorkbookPath(targetPath);
@@ -5180,19 +5176,19 @@ export default function App() {
     setFilePath(targetPath);
     setDatasetInfo({ columns: firstCols, rowCount: firstRowsCount, rawText: null });
     setSheets(loadedSheets);
-    setActiveSheetIdx(0);
+    setActiveSheetIdx(initialSheetIdx);
     resetHistory();
     resetWorkbookViewState();
     setNamedRanges(loadedNamedRanges);
-    if (lazySheetCount > 1) {
-      void prefetchWorkbookSheets(targetPath, lazySheetCount, session);
-    }
+    // Large workbooks can have dozens of heavy sheets (formulas/styles/validations).
+    // Load sheets lazily when their tab is selected instead of eagerly prefetching
+    // every sheet into the UI thread, which freezes the grid on files like .xlsm workbooks.
     // Also register in backend query context so AI/SQL features work on this file (non-blocking).
     void invoke("open_dataset", { path: targetPath }).catch(() => {
       // Non-fatal: spreadsheet is still open locally.
     });
     pushRecentFile(targetPath);
-    setStatus(lazySheetCount > 1 ? `Opened ${targetPath} — ${lazySheetCount} sheets; loading others in background` : `Opened spreadsheet: ${targetPath}`);
+    setStatus(lazySheetCount > 1 ? `Opened ${targetPath} — ${lazySheetCount} sheets; other sheets load when selected` : `Opened spreadsheet: ${targetPath}`);
   }
 
   async function onSaveWorkbook(saveAs = false) {
@@ -5981,29 +5977,32 @@ export default function App() {
     }
   }
 
-  const activeNorm = normalizeResult(rawResult);
+  const activeNorm = useMemo(() => normalizeResult(rawResult), [rawResult]);
   const baseColumns = activeNorm.columns;
   const baseRows = activeNorm.rows;
   const { totalRows, elapsedMs } = activeNorm;
-  let maxSheetRow = baseRows.length - 1;
-  let maxSheetCol = baseColumns.length - 1;
-  const scanSheetKey = (key: string) => {
-    const sep = key.indexOf("_");
-    if (sep < 0) return;
-    const r = Number(key.slice(0, sep));
-    const c = Number(key.slice(sep + 1));
-    if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) return;
-    if (r > maxSheetRow) maxSheetRow = r;
-    if (c > maxSheetCol) maxSheetCol = c;
-  };
-  for (const key of Object.keys(activeSheet.edits)) scanSheetKey(key);
-  for (const key of Object.keys(activeSheet.formulas || {})) scanSheetKey(key);
-  const rows = maxSheetRow + 1 > baseRows.length
-    ? [...baseRows, ...Array.from({ length: maxSheetRow + 1 - baseRows.length }, () => [] as unknown[])]
-    : baseRows;
-  const columns: ColumnMeta[] = maxSheetCol + 1 > baseColumns.length
-    ? [...baseColumns, ...Array.from({ length: maxSheetCol + 1 - baseColumns.length }, (_, i) => ({ name: colIndexToLetter(baseColumns.length + i) } as ColumnMeta))]
-    : baseColumns;
+  const { rows, columns } = useMemo(() => {
+    let maxSheetRow = baseRows.length - 1;
+    let maxSheetCol = baseColumns.length - 1;
+    const scanSheetKey = (key: string) => {
+      const sep = key.indexOf("_");
+      if (sep < 0) return;
+      const r = Number(key.slice(0, sep));
+      const c = Number(key.slice(sep + 1));
+      if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) return;
+      if (r > maxSheetRow) maxSheetRow = r;
+      if (c > maxSheetCol) maxSheetCol = c;
+    };
+    for (const key of Object.keys(activeSheet.edits)) scanSheetKey(key);
+    for (const key of Object.keys(activeSheet.formulas || {})) scanSheetKey(key);
+    const nextRows = maxSheetRow + 1 > baseRows.length
+      ? [...baseRows, ...Array.from({ length: maxSheetRow + 1 - baseRows.length }, () => [] as unknown[])]
+      : baseRows;
+    const nextColumns: ColumnMeta[] = maxSheetCol + 1 > baseColumns.length
+      ? [...baseColumns, ...Array.from({ length: maxSheetCol + 1 - baseColumns.length }, (_, i) => ({ name: colIndexToLetter(baseColumns.length + i) } as ColumnMeta))]
+      : baseColumns;
+    return { rows: nextRows, columns: nextColumns };
+  }, [baseRows, baseColumns, activeSheet.edits, activeSheet.formulas]);
   const currentPage = Math.floor(activeSheet.offset / limit) + 1;
   const totalPages = totalRows !== null ? Math.max(1, Math.ceil(totalRows / limit)) : null;
   const isLastPage = totalRows !== null ? activeSheet.offset + limit >= totalRows : rows.length < limit;
@@ -6576,6 +6575,49 @@ export default function App() {
             </div>
           );
         })}
+        {appMode === "workbook" && formulaFocused && activeSheet.loaded !== false && (() => {
+          const key = `${activeCellPos.row}_${activeCellPos.col}`;
+          const merge = findMergeAt(activeSheet.merges || [], activeCellPos.row, activeCellPos.col);
+          const box = merge
+            ? getRangeBox(merge.r1, merge.c1, merge.r2, merge.c2)
+            : getCellBox(activeCellPos.row, activeCellPos.col);
+          if (!box) return null;
+          const meta = activeSheet.styles[key] || {};
+          return (
+            <div
+              className="sheet-live-edit-cell"
+              data-live-edit-cell="true"
+              style={{
+                position: "absolute",
+                left: box.left,
+                top: box.top,
+                width: box.width,
+                height: box.height,
+                boxSizing: "border-box",
+                background: meta.bg || "#ffffff",
+                border: `2px solid ${t.accent}`,
+                padding: "2px 8px",
+                display: "flex",
+                alignItems: meta.valign === "top" ? "flex-start" : meta.valign === "bottom" ? "flex-end" : "center",
+                justifyContent: meta.align === "center" ? "center" : meta.align === "right" ? "flex-end" : "flex-start",
+                color: meta.color || "#201f1e",
+                fontFamily: meta.fontFamily,
+                fontSize: typeof meta.fontSize === "number" ? `${meta.fontSize}px` : "12px",
+                fontWeight: meta.bold ? 700 : undefined,
+                fontStyle: meta.italic ? "italic" : undefined,
+                textDecoration: meta.underline && meta.strikethrough ? "underline line-through" : meta.underline ? "underline" : meta.strikethrough ? "line-through" : undefined,
+                textAlign: meta.align,
+                pointerEvents: "none",
+                zIndex: 19,
+                overflow: "hidden",
+                whiteSpace: meta.wrap ? "pre-wrap" : "nowrap",
+                lineHeight: 1.2,
+              }}
+            >
+              <span className="sheet-live-edit-text">{cellInput || "\u00a0"}</span>
+            </div>
+          );
+        })()}
       </div>
     );
   }
@@ -6696,6 +6738,7 @@ export default function App() {
       minWidth: 50,
       maxWidth: 96,
       pinned: "left",
+      lockPinned: true,
       sortable: false,
       filter: false,
       editable: false,
@@ -6710,7 +6753,8 @@ export default function App() {
       const headerName = showLetters ? (col.name === letter ? letter : `${letter} · ${baseName}`) : baseName;
       const colKey = col.name || `c_${idx}`;
       const hidden = (activeSheet.hiddenCols || []).includes(colKey);
-      const width = activeSheet.colWidths?.[colKey];
+      const legacyWidth = activeSheet.colWidths?.[colKey];
+      const width = legacyWidth != null && Number.isFinite(legacyWidth) && legacyWidth > 0 ? legacyWidth : null;
       return {
         headerName,
         headerTooltip: col.data_type ? `${col.name} (${col.data_type})` : col.name,
@@ -6718,6 +6762,7 @@ export default function App() {
         colId: `c_${idx}`,
         hide: hidden,
         pinned: idx < freezeCols ? "left" : null,
+        lockPinned: idx < freezeCols,
         sortable: true,
         resizable: true,
         filter: true,
@@ -6743,7 +6788,8 @@ export default function App() {
           if (m && m.r1 === rr && m.c1 === idx) return Math.max(1, m.r2 - m.r1 + 1);
           return 1;
         },
-        minWidth: 80,
+        minWidth: width != null ? Math.min(24, Math.max(8, Math.round(width))) : 80,
+        flex: width != null ? 0 : undefined,
         width: width ?? 120,
         valueFormatter: (params) => {
           const rr = gridRowIndex(params.node);
@@ -6878,9 +6924,13 @@ export default function App() {
     for (const [r, c, value] of editEntries) {
       out[r][`c_${c}`] = value;
     }
+    const hiddenRowSet = new Set<number>(activeSheet.hiddenRows || []);
+    const isVisibleRow = (rowObj: Record<string, unknown>) => !hiddenRowSet.has(Number(rowObj.__sheetRowIdx));
     const activeSlicers = (activeSheet.slicers || []).filter((s) => Array.isArray(s.items) && s.items.length > 0);
     const activeTimelines = (activeSheet.timelines || []).filter((tl) => Boolean(tl.start?.trim() || tl.end?.trim()));
-    if (activeSlicers.length === 0 && activeTimelines.length === 0) return out;
+    if (activeSlicers.length === 0 && activeTimelines.length === 0) {
+      return hiddenRowSet.size > 0 ? out.filter(isVisibleRow) : out;
+    }
     const source = { rows, edits: activeSheet.edits };
     type LocalRowFilter = { rect: FeatureRect; col: number; matches: (value: unknown) => boolean };
     const filters: LocalRowFilter[] = [];
@@ -6911,12 +6961,26 @@ export default function App() {
         matches: (value) => valueInTimelineRange(value, timeline.start, timeline.end),
       });
     }
-    if (filters.length === 0) return out;
-    return out.filter((_, rIdx) => filters.every((f) => {
+    if (filters.length === 0) return hiddenRowSet.size > 0 ? out.filter(isVisibleRow) : out;
+    const filtered = out.filter((_, rIdx) => filters.every((f) => {
       if (rIdx <= f.rect.r1 || rIdx > f.rect.r2) return true;
       return f.matches(cellValueAt(source, rIdx, f.col));
     }));
-  }, [rows, activeSheet.edits, activeSheet.slicers, activeSheet.timelines, activeSheet.tables, activeSheet.pivotTables]);
+    return hiddenRowSet.size > 0 ? filtered.filter(isVisibleRow) : filtered;
+  }, [rows, activeSheet.edits, activeSheet.slicers, activeSheet.timelines, activeSheet.tables, activeSheet.pivotTables, activeSheet.hiddenRows]);
+
+  const sheetRowToGridIndex = useMemo(() => {
+    const map = new Map<number, number>();
+    rowData.forEach((rowObj, idx) => {
+      const sheetRow = Number((rowObj as Record<string, unknown>).__sheetRowIdx);
+      if (Number.isFinite(sheetRow)) map.set(sheetRow, idx);
+    });
+    return map;
+  }, [rowData]);
+
+  function gridIndexForSheetRow(row: number): number {
+    return sheetRowToGridIndex.get(row) ?? Math.max(0, Math.min(rowData.length - 1, row));
+  }
 
   const isRowPinned = useCallback((node: any): "top" | undefined => {
     const idx = gridRowIndex(node);
@@ -7074,10 +7138,11 @@ export default function App() {
     window.setTimeout(() => {
       const api = gridApiRef.current;
       if (!api || api.isDestroyed?.()) return;
+      const gridRow = gridIndexForSheetRow(nr);
       try {
-        api.ensureIndexVisible?.(nr, "auto");
+        api.ensureIndexVisible?.(gridRow, "auto");
         api.ensureColumnVisible?.(`c_${nc}`, "auto");
-        api.setFocusedCell?.(nr, `c_${nc}`);
+        api.setFocusedCell?.(gridRow, `c_${nc}`);
       } catch { /* pinned or virtualized rows can reject focus sync */ }
     }, 0);
   }
@@ -9656,8 +9721,14 @@ export default function App() {
               updateFunctionSuggestions(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length);
             }}
             onClick={(e) => updateFunctionSuggestions(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-            onFocus={(e) => updateFunctionSuggestions(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-            onBlur={() => { window.setTimeout(() => setShowFunctionSuggestions(false), 150); }}
+            onFocus={(e) => {
+              setFormulaFocused(true);
+              updateFunctionSuggestions(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+            }}
+            onBlur={() => {
+              setFormulaFocused(false);
+              window.setTimeout(() => setShowFunctionSuggestions(false), 150);
+            }}
             placeholder={appMode === "workbook" ? "Edit cell value or formula (=SUM(A:A))..." : "Enter SQL or formula (=SUM(C1:C20), =AVG(price))..."}
             style={{ flex: 1, minWidth: 60, padding: "5px 8px", fontFamily: "Consolas, 'SF Mono', monospace", fontSize: 12, border: "none", outline: "none", background: "transparent", color: "#201f1e" }}
             autoComplete="off"
@@ -9712,9 +9783,10 @@ export default function App() {
                 setActiveCellRef(`${colIndexToLetter(c)}${r + activeSheet.offset + 1}`);
                 setSelectionRange(null);
                 setAnchorCell({ row: r, col: c });
-                gridApiRef.current?.ensureIndexVisible?.(r);
+                const gridRow = gridIndexForSheetRow(r);
+                gridApiRef.current?.ensureIndexVisible?.(gridRow);
                 gridApiRef.current?.ensureColumnVisible?.(`c_${c}`);
-                gridApiRef.current?.setFocusedCell?.(r, `c_${c}`);
+                gridApiRef.current?.setFocusedCell?.(gridRow, `c_${c}`);
                 setStatus(`Found "${findText}" at ${colIndexToLetter(c)}${r + activeSheet.offset + 1}`);
                 return;
               }
@@ -9984,9 +10056,10 @@ export default function App() {
             .sort((a, b) => a.row - b.row || a.col - b.col);
           const jumpToNote = (row: number, col: number) => {
             selectCell(row, col);
-            gridApiRef.current?.ensureIndexVisible?.(row);
+            const gridRow = gridIndexForSheetRow(row);
+            gridApiRef.current?.ensureIndexVisible?.(gridRow);
             gridApiRef.current?.ensureColumnVisible?.(`c_${col}`);
-            gridApiRef.current?.setFocusedCell?.(row, `c_${col}`);
+            gridApiRef.current?.setFocusedCell?.(gridRow, `c_${col}`);
           };
           const updateNote = (key: string, next: string | null) => {
             pushHistory();

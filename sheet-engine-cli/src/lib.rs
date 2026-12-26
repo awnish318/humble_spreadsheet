@@ -429,6 +429,9 @@ pub struct WorkbookSummary {
     pub sheets: Vec<String>,
     #[serde(default)]
     pub named_ranges: Vec<NamedRange>,
+    /// Index of the workbook's active tab (`activeTab` in workbook.xml).
+    #[serde(default)]
+    pub active_sheet_index: usize,
     /// Things present in the source file that Sheet Desktop cannot write back
     /// faithfully. The UI surfaces these before overwriting the original file.
     #[serde(default)]
@@ -1249,6 +1252,10 @@ fn style_to_format(style: &SheetCellStyle) -> Format {
 #[derive(Default, Clone, Debug)]
 struct SheetExtras {
     col_widths: HashMap<u32, f64>,
+    /// Columns whose width was explicitly set (`customWidth`/`hidden`). Only these
+    /// expand the imported column count; widths for untouched default-width columns
+    /// are kept only for columns that already exist in the sheet data.
+    explicit_col_widths: Vec<u32>,
     row_heights: HashMap<u32, f64>,
     hidden_cols: Vec<u32>,
     hidden_rows: Vec<u32>,
@@ -3059,8 +3066,11 @@ fn apply_sheet_xml_attrs(extras: &mut SheetExtras, e: &BytesStart<'_>) {
                     if hidden {
                         extras.hidden_cols.push(idx);
                     }
+                    if custom || hidden {
+                        extras.explicit_col_widths.push(idx);
+                    }
                     if let Some(w) = width {
-                        if (custom || hidden) && w > 0.0 {
+                        if w > 0.0 {
                             extras.col_widths.insert(idx, (w * 7.0).round());
                         }
                     }
@@ -3070,13 +3080,11 @@ fn apply_sheet_xml_attrs(extras: &mut SheetExtras, e: &BytesStart<'_>) {
         "row" => {
             let mut r: Option<u32> = None;
             let mut hidden = false;
-            let mut custom_height = false;
             let mut ht: Option<f64> = None;
             for attr in e.attributes().flatten() {
                 match attr.key.local_name().as_ref() {
                     "r" => r = attr_u32_raw(&attr.value),
                      "hidden" => hidden = attr_bool_raw(&attr.value),
-                     "customHeight" => custom_height = attr_bool_raw(&attr.value),
                      "ht" => ht = attr_f64_raw(&attr.value),
                     _ => {}
                 }
@@ -3087,13 +3095,11 @@ fn apply_sheet_xml_attrs(extras: &mut SheetExtras, e: &BytesStart<'_>) {
                     if hidden {
                         extras.hidden_rows.push(idx);
                     }
-                    if custom_height {
-                        if let Some(ht) = ht {
-                            if ht > 0.0 {
-                                extras
-                                    .row_heights
-                                    .insert(idx, (ht * 4.0 / 3.0).round());
-                            }
+                    if let Some(ht) = ht {
+                        if ht > 0.0 {
+                            extras
+                                .row_heights
+                                .insert(idx, (ht * 4.0 / 3.0).round());
                         }
                     }
                 }
@@ -3501,6 +3507,7 @@ struct XlsxIndex {
     named_ranges: Vec<NamedRange>,
     print_areas: HashMap<usize, String>,
     print_titles: HashMap<usize, String>,
+    active_sheet: usize,
 }
 
 fn read_xlsx_index(zip: &mut zip::ZipArchive<File>) -> XlsxIndex {
@@ -3538,6 +3545,13 @@ fn read_xlsx_index(zip: &mut zip::ZipArchive<File>) -> XlsxIndex {
     loop {
         match wb_reader.read_event() {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "workbookView" => {
+                    if let Some(tab) = attr_value(&e, "activeTab")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                    {
+                        index.active_sheet = tab;
+                    }
+                }
                 "sheet" => {
                     if let (Some(name), Some(rid)) =
                         (attr_value(&e, "name"), attr_value(&e, "id"))
@@ -3564,15 +3578,23 @@ fn read_xlsx_index(zip: &mut zip::ZipArchive<File>) -> XlsxIndex {
                 }
                 _ => {}
             },
-            Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() == "sheet" {
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "workbookView" => {
+                    if let Some(tab) = attr_value(&e, "activeTab")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                    {
+                        index.active_sheet = tab;
+                    }
+                }
+                "sheet" => {
                     if let (Some(name), Some(rid)) =
                         (attr_value(&e, "name"), attr_value(&e, "id"))
                     {
                         sheet_rids.push((name, rid));
                     }
                 }
-            }
+                _ => {}
+            },
             Ok(Event::Text(e)) => {
                 if current_print.is_some() || current_named.is_some() {
                     current_text.push_str(&e.xml_content(XmlVersion::Implicit1_0));
@@ -3834,7 +3856,7 @@ fn build_xlsx_sheet<R: Read + std::io::Seek>(
                 max_col = max_col.max(c.saturating_add(1).min(XLSX_MAX_IMPORT_COLS));
             }
         }
-        for key in extras.col_widths.keys() {
+        for key in &extras.explicit_col_widths {
             if *key < XLSX_MAX_IMPORT_COLS {
                 max_col = max_col.max(key.saturating_add(1));
             }
@@ -3893,7 +3915,9 @@ fn build_xlsx_sheet<R: Read + std::io::Seek>(
     sheet.columns = (0..max_col as usize).map(col_index_to_letter).collect();
     sheet.rows = rows;
     for (idx, px) in extras.col_widths {
-        sheet.col_widths.insert(col_index_to_letter(idx as usize), px);
+        if idx < max_col {
+            sheet.col_widths.insert(col_index_to_letter(idx as usize), px);
+        }
     }
     for (idx, px) in extras.row_heights {
         sheet.row_heights.insert(idx.to_string(), px);
@@ -4029,9 +4053,11 @@ fn read_xlsx_workbook_summary(path: &str) -> Result<WorkbookSummary, Box<dyn Err
     if index.entries.is_empty() {
         return Err("Workbook has no sheets".into());
     }
+    let active_sheet_index = index.active_sheet.min(index.entries.len() - 1);
     Ok(WorkbookSummary {
         sheets: index.entries.into_iter().map(|(name, _)| name).collect(),
         named_ranges: index.named_ranges,
+        active_sheet_index,
         compatibility_warnings,
     })
 }
@@ -4069,6 +4095,7 @@ pub fn read_workbook_summary(path: &str) -> Result<WorkbookSummary, Box<dyn Erro
         Ok(WorkbookSummary {
             sheets,
             named_ranges: Vec::new(),
+            active_sheet_index: 0,
             compatibility_warnings: legacy_format_warnings(path),
         })
     } else {
