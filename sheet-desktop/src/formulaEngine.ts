@@ -26,6 +26,7 @@ export type EvalSheet = {
   rows: unknown[][];
   columns?: ColumnMeta[];
   edits: Record<string, unknown>;
+  unavailableReason?: string;
 };
 
 export type EvalContext = {
@@ -1081,6 +1082,7 @@ class FormulaParser {
   private parseSheetQualified(sheetName: string): FormulaValue {
     const sheet = this.resolveSheetByName(sheetName);
     if (!sheet) return formulaError("#REF!");
+    if (sheet.unavailableReason) return formulaError(sheet.unavailableReason);
     const tok = this.next();
     if (!tok) return formulaError("#REF!");
     if (tok.kind !== "ident") return formulaError("#REF!");
@@ -1125,6 +1127,7 @@ class FormulaParser {
         if (!target || target.kind !== "ident") return formulaError("#REF!");
         const sheet = this.resolveSheetByName(sheetName);
         if (!sheet) return formulaError("#REF!");
+        if (sheet.unavailableReason) return formulaError(sheet.unavailableReason);
         const sheetCtx: EvalContext = {
           rows: sheet.rows,
           columns: sheet.columns ?? [],

@@ -1460,15 +1460,41 @@ button:disabled {
   }
 }
 
-/* Embedded charts & images panel */
+/* Embedded charts & images panel: floating, draggable and resizable overlay */
 .embedded-visuals-panel {
-  flex-shrink: 0;
+  position: fixed;
+  right: 14px;
+  bottom: 38px;
+  z-index: 60;
+  width: min(480px, 52vw);
+  max-height: 38vh;
+  min-width: 240px;
+  min-height: 32px;
+  max-width: 82vw;
+  resize: both;
+  overflow: hidden;
   background: #faf9f8;
-  border-top: 1px solid #d2d0ce;
+  border: 1px solid #c8c6c4;
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
   display: flex;
   flex-direction: column;
-  max-height: 34vh;
-  min-height: 0;
+}
+.embedded-visuals-panel.is-collapsed {
+  width: 330px;
+  min-width: 260px;
+  max-height: 34px;
+  resize: none;
+}
+.embedded-visuals-header {
+  cursor: move;
+  user-select: none;
+}
+.embedded-visuals-grip {
+  color: #8a8886;
+  font-size: 11px;
+  letter-spacing: -2px;
+  flex-shrink: 0;
 }
 .embedded-visuals-header {
   display: flex;
@@ -1479,6 +1505,8 @@ button:disabled {
   background: #ffffff;
   border-bottom: 1px solid #edebe9;
   flex-shrink: 0;
+}.embedded-visuals-panel.is-collapsed .embedded-visuals-header {
+  border-bottom: none;
 }
 .embedded-visuals-action {
   border: 1px solid #d2d0ce;
@@ -3858,4 +3886,148 @@ button:disabled {
 }
 .file-kv-list span {
   color: #605e5c;
+}
+
+
+/* ===== Sheet header wrapping, selection, resize cursors ===== */
+.grid-wrap .ag-header-row {
+  height: 52px !important;
+}
+.grid-wrap .ag-header-cell {
+  cursor: default;
+  padding-left: 2px;
+  padding-right: 2px;
+}
+.grid-wrap .ag-header-cell-resize {
+  cursor: col-resize;
+  z-index: 4;
+}
+.grid-wrap .ag-header-cell-resize::after {
+  display: none !important;
+}
+.grid-wrap .ag-header-cell-label,
+.grid-wrap .ag-header-cell-comp-wrapper {
+  width: 100%;
+  height: 100%;
+  cursor: default;
+  overflow: visible;
+}
+.sheet-header-content {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 1px 3px;
+  cursor: default;
+  user-select: none;
+  overflow: hidden;
+}
+.sheet-header-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  align-content: center;
+  gap: 0;
+  line-height: 1.12;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 100%;
+  overflow: hidden;
+}
+.sheet-header-label > span {
+  white-space: pre-wrap;
+}
+.sheet-header-sort {
+  font-size: 8px;
+  line-height: 1;
+  color: #107c41;
+  flex: 0 0 auto;
+}
+.ag-header-cell.sheet-header-selected,
+.ag-header-cell.sheet-header-selected .ag-header-cell-comp-wrapper,
+.ag-header-cell.sheet-header-selected .sheet-header-content {
+  background: #dcefe3 !important;
+  color: #0b5c2e !important;
+}
+.sheet-header-corner {
+  font-weight: 700;
+}
+.grid-wrap .ag-cell[col-id="__rowIndex"] {
+  cursor: default;
+  user-select: none;
+}
+.grid-wrap .ag-row-numbers-resizer,
+.grid-wrap .ag-row-resizer {
+  cursor: row-resize;
+}
+.ag-center-cols-clipper,
+.ag-center-cols-viewport,
+.ag-body-viewport {
+  cursor: default;
+}
+
+/* ===== In-header AutoFilter ===== */
+.sheet-autofilter-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.sheet-autofilter-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.sheet-autofilter-filter-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid #c8c6c4;
+  border-radius: 2px;
+  background: #ffffff;
+  color: #323130;
+  cursor: pointer;
+  line-height: 1;
+}
+.sheet-autofilter-filter-btn:hover {
+  background: #e6f2ea;
+  border-color: #107c41;
+  color: #0b5c2e;
+  filter: none;
+}
+.sheet-autofilter-filter-btn svg {
+  width: 8px;
+  height: 8px;
+}
+
+/* ===== Hover-only tab tooltip ===== */
+.sheet-tab-tooltip {
+  background: #f3f2f1;
+  color: #201f1e;
+  border: 1px solid #c8c6c4;
+  border-radius: 3px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  padding: 4px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
 }

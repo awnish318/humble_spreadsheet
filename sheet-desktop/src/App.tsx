@@ -882,7 +882,6 @@ function applyEditsToSparseRows(rows: unknown[][], edits: Record<string, unknown
 }
 
 function recomputeLoadedWorkbookSheets(list: SheetState[], namedRanges: NamedRange[] = []): SheetState[] {
-  if (list.some((s) => s.loaded === false || s.loading === true)) return list;
   if (totalFormulaCount(list) > MAX_EAGER_FORMULA_RECOMPUTE) return list;
   const recomputed = recomputeWorkbookFormulas(list, namedRanges);
   return recomputed.map((sheet, idx) => {
@@ -1084,12 +1083,22 @@ function makeEvalContext(
   const resolveSheet = (name: string): EvalSheet | null => {
     const target = list.findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
     if (target < 0) return null;
+    const sheet = list[target];
+    if (sheet.loaded === false || sheet.loading === true) {
+      return {
+        name: sheet.name,
+        rows: [],
+        columns: [],
+        edits: {},
+        unavailableReason: sheet.loadError ? "#REF!" : "#LOADING!",
+      };
+    }
     const base = getBase(target);
     return {
-      name: list[target].name,
+      name: sheet.name,
       rows: base.rows,
       columns: base.columns,
-      edits: editsByIndex?.get(target) ?? list[target].edits,
+      edits: editsByIndex?.get(target) ?? sheet.edits,
     };
   };
   const current = list[idx];
@@ -1118,7 +1127,7 @@ function isNonEmptyCellValue(v: unknown): boolean {
 }
 
 function recomputeWorkbookFormulas(list: SheetState[], namedRanges: NamedRange[]): SheetState[] {
-  if (list.some((s) => s.loaded === false || s.loading === true)) return list;
+  if (list.every((s) => s.loaded === false)) return list;
   const hasFormulas = list.some((s) => Object.keys(s.formulas || {}).length > 0);
   const hasSpills = list.some((s) => Object.keys(s.spillSources || {}).length > 0);
   if (!hasFormulas && !hasSpills) return list;
@@ -2075,6 +2084,76 @@ function EmbeddedChartSvg({ chart, sheets, activeSheetName }: { chart: EmbeddedC
   );
 }
 
+type SheetHeaderRenderProps = {
+  column?: { getColId?: () => string; getSort?: () => string | null };
+  displayName?: string;
+  onHeaderSelect?: (colId: string, shiftKey: boolean, event?: React.MouseEvent) => void;
+};
+
+function renderWrappedHeaderLabel(label: string) {
+  const chunks = String(label || "").split(/(?<=[_·\-\s/])/g);
+  const out: React.ReactNode[] = [];
+  chunks.forEach((chunk, i) => {
+    if (!chunk) return;
+    out.push(<span key={`chunk-${i}`}>{chunk}</span>);
+    if (i < chunks.length - 1) out.push(<wbr key={`wbr-${i}`} />);
+  });
+  return out;
+}
+
+function SheetHeaderComponent(props: SheetHeaderRenderProps) {
+  const colId = props.column?.getColId?.() ?? "";
+  const isCorner = colId === "__rowIndex";
+  const colIndex = colId.startsWith("c_") ? colId.slice(2) : "";
+  const sort = props.column?.getSort?.() ?? null;
+  const label = props.displayName ?? "";
+  return (
+    <div
+      className={`sheet-header-content${isCorner ? " sheet-header-corner" : ""}`}
+      data-sheet-header-kind={isCorner ? "all" : "column"}
+      data-sheet-col-index={colIndex}
+      title={isCorner ? "Click to select entire sheet" : label}
+      onMouseDown={(e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        props.onHeaderSelect?.(colId, e.shiftKey, e);
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <span className="sheet-header-label">{isCorner ? "#" : renderWrappedHeaderLabel(label)}</span>
+      {sort && <span className="sheet-header-sort" aria-hidden="true">{sort === "asc" ? "▲" : "▼"}</span>}
+    </div>
+  );
+}
+
+type AutoFilterCellProps = {
+  value?: unknown;
+  valueFormatted?: string | null;
+  onOpenFilter?: (anchor: HTMLElement) => void;
+};
+
+function AutoFilterHeaderCell(props: AutoFilterCellProps) {
+  const text = props.valueFormatted ?? (props.value === null || props.value === undefined ? "" : String(props.value));
+  return (
+    <div className="sheet-autofilter-cell">
+      <span className="sheet-autofilter-value">{text}</span>
+      {props.onOpenFilter && (
+        <button
+          type="button"
+          className="sheet-autofilter-filter-btn"
+          aria-label="Open AutoFilter menu"
+          title="AutoFilter"
+          onMouseDown={(e) => { e.stopPropagation(); }}
+          onClick={(e) => { e.stopPropagation(); props.onOpenFilter?.(e.currentTarget); }}
+        >
+          <Icon name="chevron-down" size={10} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function EmbeddedVisualsPanel({
   charts,
   images,
@@ -2095,12 +2174,54 @@ function EmbeddedVisualsPanel({
   onHide: () => void;
 }) {
   const total = charts.length + images.length;
+  const panelRef = useRef<HTMLElement | null>(null);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const dragRef = useRef<{ startX: number; startY: number; left: number; top: number } | null>(null);
+
+  const beginDrag = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    const el = panelRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    e.preventDefault();
+    dragRef.current = { startX: e.clientX, startY: e.clientY, left: rect.left, top: rect.top };
+    const onMove = (ev: MouseEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const width = panelRef.current?.getBoundingClientRect().width ?? 360;
+      const height = panelRef.current?.getBoundingClientRect().height ?? 120;
+      const maxLeft = Math.max(8, window.innerWidth - width - 8);
+      const maxTop = Math.max(8, window.innerHeight - height - 38);
+      setPosition({
+        left: Math.max(8, Math.min(maxLeft, drag.left + ev.clientX - drag.startX)),
+        top: Math.max(8, Math.min(maxTop, drag.top + ev.clientY - drag.startY)),
+      });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   if (total === 0) return null;
+  const style: React.CSSProperties = position
+    ? { left: position.left, top: position.top, right: "auto", bottom: "auto" }
+    : {};
   return (
-    <section className="embedded-visuals-panel" aria-label="Embedded charts and images">
-      <div className="embedded-visuals-header">
+    <section
+      ref={panelRef}
+      className={`embedded-visuals-panel${collapsed ? " is-collapsed" : ""}`}
+      aria-label="Embedded charts and images"
+      style={style}
+    >
+      <div className="embedded-visuals-header" onMouseDown={beginDrag} onDoubleClick={onToggleCollapsed} title="Drag to move · double-click to collapse">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <span style={{ fontWeight: 600, fontSize: 12, color: "#323130" }}>Charts & Images</span>
+          <span className="embedded-visuals-grip" aria-hidden="true">⋮⋮</span>
+          <span style={{ fontWeight: 600, fontSize: 12, color: "#323130" }}>Charts &amp; Images</span>
           <span style={{ fontSize: 11, color: "#605e5c" }}>
             {charts.length > 0 ? `${charts.length} chart${charts.length === 1 ? "" : "s"}` : ""}
             {charts.length > 0 && images.length > 0 ? " · " : ""}
@@ -2108,7 +2229,7 @@ function EmbeddedVisualsPanel({
           </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          <button type="button" className="embedded-visuals-action" onClick={onToggleCollapsed} title={collapsed ? "Show embedded visuals" : "Collapse embedded visuals"}>
+          <button type="button" className="embedded-visuals-action" onClick={onToggleCollapsed} title={collapsed ? "Expand embedded visuals" : "Collapse embedded visuals"}>
             {collapsed ? "Show" : "Collapse"}
           </button>
           <button type="button" className="embedded-visuals-action" onClick={onHide} title="Hide embedded visuals (View tab or sheet switch shows them again)">
@@ -2648,10 +2769,17 @@ export default function App() {
   const [showChart, setShowChart] = useState<boolean>(false);
   const [showFormulas, setShowFormulas] = useState<boolean>(false);
   const [showEmbeddedVisuals, setShowEmbeddedVisuals] = useState<boolean>(true);
-  const [embeddedVisualsCollapsed, setEmbeddedVisualsCollapsed] = useState<boolean>(false);
+  const [embeddedVisualsCollapsed, setEmbeddedVisualsCollapsed] = useState<boolean>(true);
+  const [autoFilterEnabled, setAutoFilterEnabled] = useState<boolean>(false);
+  const [autoFilterModel, setAutoFilterModel] = useState<Record<number, string[]>>({});
+  const [autoFilterPopover, setAutoFilterPopover] = useState<{ col: number; left: number; top: number; draft: string[]; search: string; allValues: string[] } | null>(null);
+  const [tabTooltip, setTabTooltip] = useState<{ left: number; top: number; text: string } | null>(null);
   const [formatPainter, setFormatPainter] = useState<CellStyleMeta | null>(null);
   const [selectionRange, setSelectionRange] = useState<{ r1: number; c1: number; r2: number; c2: number } | null>(null);
+  const [selectionKind, setSelectionKind] = useState<"cells" | "columns" | "rows" | "all">("cells");
   const [anchorCell, setAnchorCell] = useState<{ row: number; col: number } | null>(null);
+  const ctrlAArmedRef = useRef<{ sheetIdx: number; rectKey: string } | null>(null);
+  const headerSelectionDragRef = useRef<{ kind: "columns" | "rows"; anchor: number } | null>(null);
   const [bandedRows, setBandedRows] = useState<boolean>(false);
 
   const [copilotOpen, setCopilotOpen] = useState<boolean>(() => {
@@ -2844,6 +2972,50 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [showDrawingCanvas, replayProgress === null]);
 
+  function autoFitRowHeightAt(rowIdx: number) {
+    if (rowIdx < 0 || rowIdx >= rows.length) return;
+    const font = `400 12px ${SHEET_FONT_FAMILY}`;
+    let maxLines = 1;
+    for (let c = 0; c < columns.length; c++) {
+      const key = `${rowIdx}_${c}`;
+      const meta = activeSheet.styles[key];
+      const raw = key in activeSheet.edits ? activeSheet.edits[key] : rows[rowIdx]?.[c];
+      if (raw === null || raw === undefined || raw === "") continue;
+      if (!meta?.wrap) continue;
+      const text = (activeSheet.formulas || {})[key] || formatCellValue(raw, meta);
+      const colName = columns[c]?.name || `c_${c}`;
+      const width = Number(activeSheet.colWidths?.[colName]) > 0 ? Number(activeSheet.colWidths[colName]) : 100;
+      const lines = wrappedTextLineCount(String(text), Math.max(8, width - SHEET_CELL_HORIZONTAL_PADDING * 2 - 2), font);
+      if (lines > maxLines) maxLines = lines;
+    }
+    const nextHeight = Math.max(24, Math.ceil(maxLines * 14.4 + 4));
+    if (Math.round(nextHeight) === Math.round((activeSheet.rowHeights?.[rowIdx] ?? 24))) return;
+    pushHistory();
+    updateActiveSheet({ rowHeights: { ...(activeSheet.rowHeights || {}), [rowIdx]: nextHeight } });
+    if (appMode === "workbook") setWorkbookDirty(true);
+    setStatus(`Row ${rowIdx + activeSheet.offset + 1} auto-fit height: ${nextHeight}px`);
+  }
+
+  function handleGridDoubleClick(e: React.MouseEvent<HTMLDivElement>) {
+    if (appMode !== "workbook") return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    // Column header resize handles are handled by AG Grid's own double-click auto-size.
+    if (target.closest(".ag-header")) return;
+    const rowEl = target.closest(".ag-row[row-index]") as HTMLElement | null;
+    if (!rowEl) return;
+    const rect = rowEl.getBoundingClientRect();
+    if (e.clientY < rect.bottom - 6) return;
+    const displayedIdx = Number(rowEl.getAttribute("row-index"));
+    if (!Number.isFinite(displayedIdx)) return;
+    const node = gridApiRef.current?.getDisplayedRowAtIndex?.(displayedIdx);
+    const rowIdx = node ? gridRowIndex(node) : displayedIdx;
+    if (rowIdx == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    autoFitRowHeightAt(rowIdx);
+  }
+
   async function loadSheetAtIndex(targetPath: string, idx: number, session: number): Promise<SheetState | null> {
     if (loadSessionRef.current !== session) return null;
     const key = `${session}:${idx}`;
@@ -2924,6 +3096,8 @@ export default function App() {
     setFillHandlePos(null);
     setFillDrag(null);
     setSelectionRange(null);
+    setSelectionKind("cells");
+    setCtrlAArmed(null);
     setAnchorCell({ row: 0, col: 0 });
     setActiveCellPos({ row: 0, col: 0 });
     setActiveCellRef("A1");
@@ -3138,7 +3312,7 @@ export default function App() {
     if (kind === "pivot") setShowPivotChartDialog(false);
     else setShowChartInsertDialog(false);
     setShowEmbeddedVisuals(true);
-    setEmbeddedVisualsCollapsed(false);
+    setEmbeddedVisualsCollapsed(true);
     setStatus(`Inserted ${kind === "pivot" ? "PivotChart" : `${label} chart`} at ${colIndexToLetter(fromCol)}${fromRow + 1} (${built.series.length} series)`);
   }
 
@@ -3346,7 +3520,7 @@ export default function App() {
       });
       setWorkbookDirty(true);
       setShowEmbeddedVisuals(true);
-      setEmbeddedVisualsCollapsed(false);
+      setEmbeddedVisualsCollapsed(true);
       setStatus(`Inserted image "${file.name || "Image"}"`);
     };
     reader.readAsDataURL(file);
@@ -3510,10 +3684,6 @@ export default function App() {
   }, [appMode, activeSheetIdx, rawResult]);
 
   useEffect(() => {
-    setNameBoxValue(activeCellRef);
-  }, [activeCellRef, activeSheetIdx]);
-
-  useEffect(() => {
     if (appMode !== "workbook" || !workbookPath) return;
     const sheet = sheets[activeSheetIdx];
     if (sheet && sheet.loaded === false && !sheet.loading && !sheet.loadError) {
@@ -3521,6 +3691,32 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appMode, workbookPath, activeSheetIdx, activeSheet?.loaded, activeSheet?.loading, activeSheet?.loadError]);
+
+  useEffect(() => {
+    if (appMode !== "workbook" || !workbookPath) return;
+    const sheet = sheetsRef.current[activeSheetIdx];
+    if (!sheet || sheet.loaded === false) return;
+    const formulas = sheet.formulas || {};
+    const refs = new Set<string>();
+    for (const formula of Object.values(formulas)) {
+      if (typeof formula !== "string" || !formula.includes("!")) continue;
+      const re = /(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_. ]*))!/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(formula))) {
+        const name = (m[1] ? m[1].replace(/''/g, "'") : m[2] || "").trim();
+        if (name) refs.add(name.toLowerCase());
+      }
+    }
+    if (refs.size === 0) return;
+    const current = sheetsRef.current;
+    refs.forEach((lower) => {
+      const target = current.findIndex((s) => s.name.toLowerCase() === lower);
+      if (target >= 0 && current[target]?.loaded === false && !current[target]?.loading && !current[target]?.loadError) {
+        void loadSheetAtIndex(workbookPath, target, loadSessionRef.current);
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appMode, workbookPath, activeSheetIdx, activeSheet.loaded, sheets.length, sheets.filter((s) => s.loaded !== false).length]);
 
   function updateSheetTabScroll() {
     const el = sheetTabsRef.current;
@@ -3560,7 +3756,7 @@ export default function App() {
   useEffect(() => {
     if (activeSheetVisualCount > 0) {
       setShowEmbeddedVisuals(true);
-      setEmbeddedVisualsCollapsed(false);
+      setEmbeddedVisualsCollapsed(true);
     }
   }, [activeSheetIdx, activeSheetVisualCount]);
 
@@ -3596,6 +3792,8 @@ export default function App() {
     }
     setContextMenu(null);
     setSelectionRange(null);
+    setSelectionKind("cells");
+    setCtrlAArmed(null);
     setAnchorCell(null);
   }
 
@@ -5156,13 +5354,15 @@ export default function App() {
     setShowChart(false);
     setShowFormulas(false);
     setShowEmbeddedVisuals(true);
-    setEmbeddedVisualsCollapsed(false);
+    setEmbeddedVisualsCollapsed(true);
     setChartType("column");
     setNameBoxOpen(false);
     setNameBoxValue("A1");
     setNewRangeName("");
     setNewRangeRef("");
     setSelectionRange(null);
+    setSelectionKind("cells");
+    setCtrlAArmed(null);
     setAnchorCell(null);
     setContextMenu(null);
     setFillDrag(null);
@@ -5994,6 +6194,15 @@ export default function App() {
 
   function handleCellClicked(e: CellClickedEvent) {
     const colId = e.column.getColId();
+    if (colId === "__rowIndex") {
+      const rowIdx = gridRowIndex(e.node) ?? e.rowIndex;
+      if (rowIdx != null) {
+        const shift = (e.event as MouseEvent | undefined)?.shiftKey;
+        const anchorRow = shift && selectionKind === "rows" && anchorCell ? anchorCell.row : (shift && selectionRange ? selectionRange.r1 : rowIdx);
+        selectRowRange(anchorRow, rowIdx);
+      }
+      return;
+    }
     if (colId.startsWith("c_")) {
       let colIdx = Number(colId.slice(2));
       let rowIdx = gridRowIndex(e.node) ?? e.rowIndex ?? 0;
@@ -6005,6 +6214,8 @@ export default function App() {
       const meta = activeSheet.styles[key];
       const formula = (activeSheet.formulas || {})[key];
       const shift = (e.event as MouseEvent | undefined)?.shiftKey;
+      setSelectionKind("cells");
+      setCtrlAArmed(null);
       if (shift && anchorCell) {
         setSelectionRange({ r1: Math.min(anchorCell.row, rowIdx), c1: Math.min(anchorCell.col, colIdx), r2: Math.max(anchorCell.row, rowIdx), c2: Math.max(anchorCell.col, colIdx) });
       } else {
@@ -6020,7 +6231,7 @@ export default function App() {
       setActiveCellPreview(formula ? String(formula) : formatCellValue(rawVal, meta));
       setCellInput(display);
       const banner = spillBannerForCell(key, rawVal, meta);
-      setFormulaResult(banner);
+      setFormulaResult(formula ? `${formula}  ->  ${evaluateFormulaPreview(String(formula), rowIdx, colIdx)}` : banner);
       if (spillAnchor) setStatus(`Spill cell ${colIndexToLetter(colIdx)}${rowIdx + activeSheet.offset + 1} — anchor ${spillAnchorRef(spillAnchor)}`);
       if (formatPainter) {
         if (appMode === "workbook" && activeSheet.protected) { setStatus("Sheet is protected — unprotect to apply formatting"); setFormatPainter(null); return; }
@@ -6059,7 +6270,7 @@ export default function App() {
     const meta = sheet.styles?.[key];
     setCellInput(formula ? formula : (raw === null || raw === undefined ? "" : String(raw)));
     setActiveCellPreview(formula ? formula : formatCellValue(raw, meta));
-    setFormulaResult(formula ? `${formula}  ->  ${formatCellValue(raw, meta)}` : spillBannerForCell(key, raw, meta));
+    setFormulaResult(formula ? `${formula}  ->  ${evaluateFormulaPreview(formula, row, col, sheet.edits)}` : spillBannerForCell(key, raw, meta));
   }
 
   function handleGridCellFocused(e: CellFocusedEvent) {
@@ -6091,6 +6302,8 @@ export default function App() {
     }
     const pos = activeCellPosRef.current;
     if (pos.row === rowIdx && pos.col === targetCol) return;
+    setSelectionKind("cells");
+    setCtrlAArmed(null);
     setAnchorCell({ row: rowIdx, col: targetCol });
     setSelectionRange(null);
     updateBarForCell(rowIdx, targetCol);
@@ -6109,6 +6322,8 @@ export default function App() {
     if (merge) { r = merge.r1; c = merge.c1; }
     const initialText = cellEditorInitialText(r, c, e.value);
     inlineDraftRef.current = { row: r, col: c, value: initialText };
+    setSelectionKind("cells");
+    setCtrlAArmed(null);
     setAnchorCell({ row: r, col: c });
     setSelectionRange(null);
     setActiveCellPos({ row: r, col: c });
@@ -6244,6 +6459,34 @@ export default function App() {
       : baseColumns;
     return { rows: nextRows, columns: nextColumns };
   }, [baseRows, baseColumns, activeSheet.edits, activeSheet.formulas]);
+
+  useEffect(() => {
+    const maxCol = Math.max(0, columns.length - 1);
+    const maxRow = Math.max(0, rows.length - 1);
+    if (selectionRange && selectionKind === "columns") {
+      setNameBoxValue(selectionRange.c1 === selectionRange.c2
+        ? `${colIndexToLetter(selectionRange.c1)}:${colIndexToLetter(selectionRange.c1)}`
+        : `${colIndexToLetter(selectionRange.c1)}:${colIndexToLetter(selectionRange.c2)}`);
+      return;
+    }
+    if (selectionRange && selectionKind === "rows") {
+      const r1 = selectionRange.r1 + activeSheet.offset + 1;
+      const r2 = selectionRange.r2 + activeSheet.offset + 1;
+      setNameBoxValue(r1 === r2 ? `${r1}:${r1}` : `${r1}:${r2}`);
+      return;
+    }
+    if (selectionRange && selectionKind === "all") {
+      setNameBoxValue(`A1:${colIndexToLetter(maxCol)}${maxRow + activeSheet.offset + 1}`);
+      return;
+    }
+    setNameBoxValue(selectionRange ? refFromRect({
+      r1: selectionRange.r1 + activeSheet.offset,
+      c1: selectionRange.c1,
+      r2: selectionRange.r2 + activeSheet.offset,
+      c2: selectionRange.c2,
+    }) : activeCellRef);
+  }, [selectionKind, selectionRange, activeCellRef, activeSheetIdx, activeSheet.offset, rows.length, columns.length]);
+
   {
     const deps = [
       activeSheetIdx,
@@ -6991,7 +7234,7 @@ export default function App() {
         headerFontWeight: 600,
         fontSize: 12,
         rowHeight: 24,
-        headerHeight: 28,
+        headerHeight: 52,
         cellHorizontalPadding: 9,
         columnBorder: showGridlines,
         rowBorder: showGridlines,
@@ -7005,6 +7248,7 @@ export default function App() {
   const columnDefs = useMemo<ColDef[]>(() => {
     const rowIndexCol: ColDef = {
       headerName: "#",
+      colId: "__rowIndex",
       width: 64,
       minWidth: 50,
       maxWidth: 96,
@@ -7015,8 +7259,23 @@ export default function App() {
       editable: false,
       resizable: true,
       cellDataType: false,
+      headerComponent: SheetHeaderComponent,
+      headerComponentParams: { onHeaderSelect: handleHeaderSelect },
+      headerClass: selectionKind === "all" ? "sheet-header-selected" : "",
       valueGetter: (params) => { const r = gridRowIndex(params.node); return r != null ? activeSheet.offset + r + 1 : ""; },
-      cellStyle: { backgroundColor: "#f3f2f1", color: "#605e5c", textAlign: "right", fontSize: "11px", borderRight: "1px solid #c8c6c4" },
+      cellStyle: (params) => {
+        const r = gridRowIndex(params.node);
+        const selected = r != null && selectionRange && (selectionKind === "rows" || selectionKind === "all")
+          && r >= selectionRange.r1 && r <= selectionRange.r2;
+        return {
+          backgroundColor: selected ? "#dcefe3" : "#f3f2f1",
+          color: selected ? "#0b5c2e" : "#605e5c",
+          fontWeight: selected ? 600 : 400,
+          textAlign: "right",
+          fontSize: "11px",
+          borderRight: "1px solid #c8c6c4",
+        };
+      },
     };
 
     const dataCols: ColDef[] = columns.map((col, idx) => {
@@ -7030,6 +7289,11 @@ export default function App() {
       return {
         headerName,
         headerTooltip: col.data_type ? `${col.name} (${col.data_type})` : col.name,
+        headerComponent: SheetHeaderComponent,
+        headerComponentParams: { onHeaderSelect: handleHeaderSelect },
+        headerClass: (selectionKind === "all" || (selectionKind === "columns" && selectionRange && idx >= selectionRange.c1 && idx <= selectionRange.c2))
+          ? "sheet-header-selected"
+          : "",
         field: `c_${idx}`,
         colId: `c_${idx}`,
         hide: hidden,
@@ -7037,8 +7301,18 @@ export default function App() {
         lockPinned: idx < freezeCols,
         sortable: true,
         resizable: true,
-        filter: true,
+        filter: false,
         cellDataType: false,
+        cellRendererSelector: (params) => {
+          const rr = gridRowIndex(params.node);
+          if (!autoFilterEnabled || rr !== 0) return undefined;
+          return {
+            component: AutoFilterHeaderCell,
+            params: {
+              onOpenFilter: (anchor: HTMLElement) => openAutoFilterPopover(idx, anchor),
+            },
+          };
+        },
         editable: (params) => {
           const rr = gridRowIndex(params.node);
           if (rr == null) return false;
@@ -7193,7 +7467,7 @@ export default function App() {
               style.color = "#a4262c";
             }
           }
-          if (typeof params.value === "string" && /^#(DIV\/0!|VALUE!|REF!|NAME\?|N\/A|NUM!|ERROR!|SPILL!|CALC!|NULL!)$/.test(params.value)) {
+          if (typeof params.value === "string" && /^#(DIV\/0!|VALUE!|REF!|NAME\?|N\/A|NUM!|ERROR!|SPILL!|CALC!|NULL!|LOADING!)/.test(params.value)) {
             style.color = "#b00020";
             style.fontWeight = "600";
             if (!meta?.bg) style.backgroundColor = "#fde7e9";
@@ -7207,7 +7481,7 @@ export default function App() {
     });
 
     return [rowIndexCol, ...dataCols];
-  }, [columns, activeSheet.offset, activeSheet.styles, activeSheet.formulas, activeSheet.spillSources, activeSheet.colWidths, activeSheet.hiddenCols, activeSheet.hiddenRows, activeSheet.rowHeights, activeSheet.notes, activeSheet.cfRules, activeSheet.merges, activeSheet.protected, appMode, showLetters, showFormulas, freezeCols, cfEnabled, cfThreshold, bandedRows, selectionRange, showGridlines]);
+  }, [columns, activeSheet.offset, activeSheet.styles, activeSheet.formulas, activeSheet.spillSources, activeSheet.colWidths, activeSheet.hiddenCols, activeSheet.hiddenRows, activeSheet.rowHeights, activeSheet.notes, activeSheet.cfRules, activeSheet.merges, activeSheet.protected, appMode, showLetters, showFormulas, freezeCols, cfEnabled, cfThreshold, bandedRows, selectionRange, selectionKind, showGridlines, autoFilterEnabled]);
 
   const rowData = useMemo(() => {
     const editEntries: Array<[number, number, unknown]> = [];
@@ -7243,7 +7517,10 @@ export default function App() {
     const isVisibleRow = (rowObj: Record<string, unknown>) => !hiddenRowSet.has(Number(rowObj.__sheetRowIdx));
     const activeSlicers = (activeSheet.slicers || []).filter((s) => Array.isArray(s.items) && s.items.length > 0);
     const activeTimelines = (activeSheet.timelines || []).filter((tl) => Boolean(tl.start?.trim() || tl.end?.trim()));
-    if (activeSlicers.length === 0 && activeTimelines.length === 0) {
+    const autoFilterEntries = autoFilterEnabled
+      ? Object.entries(autoFilterModel).filter(([, selected]) => Array.isArray(selected))
+      : [];
+    if (activeSlicers.length === 0 && activeTimelines.length === 0 && autoFilterEntries.length === 0) {
       return hiddenRowSet.size > 0 ? out.filter(isVisibleRow) : out;
     }
     const source = { rows, edits: activeSheet.edits };
@@ -7276,13 +7553,30 @@ export default function App() {
         matches: (value) => valueInTimelineRange(value, timeline.start, timeline.end),
       });
     }
-    if (filters.length === 0) return hiddenRowSet.size > 0 ? out.filter(isVisibleRow) : out;
-    const filtered = out.filter((_, rIdx) => filters.every((f) => {
-      if (rIdx <= f.rect.r1 || rIdx > f.rect.r2) return true;
-      return f.matches(cellValueAt(source, rIdx, f.col));
-    }));
-    return hiddenRowSet.size > 0 ? filtered.filter(isVisibleRow) : filtered;
-  }, [rows, activeSheet.edits, activeSheet.slicers, activeSheet.timelines, activeSheet.tables, activeSheet.pivotTables, activeSheet.hiddenRows]);
+    let result = hiddenRowSet.size > 0 ? out.filter(isVisibleRow) : out;
+    if (filters.length > 0) {
+      result = result.filter((rowObj) => {
+        const rIdx = Number(rowObj.__sheetRowIdx);
+        return filters.every((f) => {
+          if (rIdx <= f.rect.r1 || rIdx > f.rect.r2) return true;
+          return f.matches(cellValueAt(source, rIdx, f.col));
+        });
+      });
+    }
+    if (autoFilterEntries.length > 0) {
+      result = result.filter((rowObj) => {
+        const rIdx = Number(rowObj.__sheetRowIdx);
+        if (!Number.isFinite(rIdx) || rIdx === 0) return true;
+        return autoFilterEntries.every(([colStr, selected]) => {
+          const col = Number(colStr);
+          const raw = rowObj[`c_${col}`];
+          const text = raw === null || raw === undefined ? "" : String(raw);
+          return selected.includes(text);
+        });
+      });
+    }
+    return result;
+  }, [rows, activeSheet.edits, activeSheet.slicers, activeSheet.timelines, activeSheet.tables, activeSheet.pivotTables, activeSheet.hiddenRows, autoFilterEnabled, autoFilterModel]);
 
   const sheetRowToGridIndex = useMemo(() => {
     const map = new Map<number, number>();
@@ -7374,7 +7668,7 @@ export default function App() {
 
   // Sheet cells hold mixed spreadsheet values (numbers, text, formulas), so let this app's
   // own coercion handle edits instead of AG Grid's inferred per-column data type validation.
-  const defaultColDef = useMemo<ColDef>(() => ({ flex: 1, minWidth: 110, resizable: true, sortable: true, filter: true, cellDataType: false }), []);
+  const defaultColDef = useMemo<ColDef>(() => ({ flex: 1, minWidth: 110, resizable: true, sortable: true, filter: false, cellDataType: false }), []);
 
   const chartBars = useMemo(() => {
     if (!showChart || rows.length === 0) return [];
@@ -7465,6 +7759,17 @@ export default function App() {
     return false;
   }
 
+  function evaluateFormulaPreview(formula: string, row: number, col: number, editsOverride?: Record<string, unknown>): string {
+    try {
+      const ctx = makeEvalContext(sheets, activeSheetIdxRef.current, undefined, namedRangesRef.current, editsOverride, undefined, row, col);
+      const value = evaluateFormulaValue(formula, ctx);
+      if (isFormulaError(value)) return value.__formulaError === "#LOADING!" ? "#LOADING! (referenced sheet is still loading)" : value.__formulaError;
+      return formatFormulaResult(value);
+    } catch (err) {
+      return `#ERROR! (${String(err)})`;
+    }
+  }
+
   function updateBarForCell(row: number, col: number) {
     const key = `${row}_${col}`;
     const raw = key in activeSheet.edits ? activeSheet.edits[key] : rows[row]?.[col];
@@ -7474,7 +7779,7 @@ export default function App() {
     setActiveCellRef(`${colIndexToLetter(col)}${row + activeSheet.offset + 1}`);
     setCellInput(formula ? formula : (raw === null || raw === undefined ? "" : String(raw)));
     setActiveCellPreview(formula ? formula : formatCellValue(raw, meta));
-    setFormulaResult(spillBannerForCell(key, raw, meta));
+    setFormulaResult(formula ? `${formula}  ->  ${evaluateFormulaPreview(formula, row, col)}` : spillBannerForCell(key, raw, meta));
   }
 
   function selectCell(row: number, col: number, extend = false) {
@@ -7486,6 +7791,8 @@ export default function App() {
     const maxCol = Math.max(0, columns.length - 1);
     const nr = Math.max(0, Math.min(maxRow, row));
     const nc = Math.max(0, Math.min(maxCol, col));
+    setSelectionKind("cells");
+    setCtrlAArmed(null);
     if (extend) {
       const base = anchorCell ?? activeCellPos;
       setAnchorCell(base);
@@ -7620,31 +7927,200 @@ export default function App() {
     return { row: lastRow, col: lastCol };
   }
 
+  function handleHeaderSelect(colId: string, shiftKey: boolean, _event?: React.MouseEvent) {
+    if (appMode === "workbook" && activeSheet.loaded === false) return;
+    if (colId === "__rowIndex") {
+      selectAllCells();
+      return;
+    }
+    if (!colId.startsWith("c_")) return;
+    const idx = Number(colId.slice(2));
+    if (!Number.isFinite(idx)) return;
+    const maxCol = Math.max(0, columns.length - 1);
+    const target = Math.max(0, Math.min(maxCol, idx));
+    const anchorCol = shiftKey
+      ? (selectionKind === "columns" && anchorCell ? anchorCell.col : (selectionRange ? selectionRange.c1 : activeCellPos.col))
+      : target;
+    selectColumnRange(anchorCol, target);
+    setAnchorCell({ row: 0, col: anchorCol });
+    headerSelectionDragRef.current = { kind: "columns", anchor: anchorCol };
+    const onMove = (ev: MouseEvent) => {
+      const drag = headerSelectionDragRef.current;
+      if (!drag || drag.kind !== "columns") return;
+      const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+      const header = el?.closest?.("[data-sheet-col-index]") as HTMLElement | null;
+      if (!header) return;
+      const col = Number(header.dataset.sheetColIndex);
+      if (Number.isFinite(col)) selectColumnRange(drag.anchor, col);
+    };
+    const onUp = () => {
+      headerSelectionDragRef.current = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function startRowHeaderDrag(anchorRow: number) {
+    headerSelectionDragRef.current = { kind: "rows", anchor: anchorRow };
+    const onMove = (ev: MouseEvent) => {
+      const drag = headerSelectionDragRef.current;
+      if (!drag || drag.kind !== "rows") return;
+      const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+      const cell = el?.closest?.('.ag-cell[col-id="__rowIndex"], .ag-cell[row-index]') as HTMLElement | null;
+      if (!cell) return;
+      const rowEl = cell.closest('.ag-row[row-index]') as HTMLElement | null;
+      const rowIdx = Number(cell.getAttribute("row-index") ?? rowEl?.getAttribute("row-index"));
+      if (!Number.isFinite(rowIdx)) return;
+      const rowField = gridApiRef.current?.getDisplayedRowAtIndex?.(rowIdx);
+      const rr = rowField ? gridRowIndex(rowField) : null;
+      if (rr != null) selectRowRange(drag.anchor, rr);
+    };
+    const onUp = () => {
+      headerSelectionDragRef.current = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function openAutoFilterPopover(col: number, anchor: HTMLElement) {
+    const norm = normalizeResult(rawResult);
+    const seen = new Set<string>();
+    const allValues: string[] = [];
+    for (let r = 1; r < norm.rows.length; r++) {
+      const key = `${r}_${col}`;
+      const raw = key in activeSheet.edits ? activeSheet.edits[key] : norm.rows[r]?.[col];
+      const text = raw === null || raw === undefined ? "" : String(raw);
+      if (!seen.has(text)) { seen.add(text); allValues.push(text); }
+    }
+    allValues.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    const selected = autoFilterModel[col] ? [...autoFilterModel[col]] : [...allValues];
+    const rect = anchor.getBoundingClientRect();
+    const width = 230;
+    const height = 306;
+    setAutoFilterPopover({
+      col,
+      left: Math.max(8, Math.min(window.innerWidth - width - 8, rect.left)),
+      top: Math.max(8, Math.min(window.innerHeight - height - 8, rect.bottom + 2)),
+      draft: selected,
+      search: "",
+      allValues,
+    });
+  }
+
+  function applyAutoFilterPopover() {
+    const pop = autoFilterPopover;
+    if (!pop) return;
+    if (pop.draft.length === 0) {
+      setAutoFilterModel((prev) => ({ ...prev, [pop.col]: [] }));
+    } else if (pop.draft.length === pop.allValues.length) {
+      setAutoFilterModel((prev) => { const next = { ...prev }; delete next[pop.col]; return next; });
+    } else {
+      setAutoFilterModel((prev) => ({ ...prev, [pop.col]: [...pop.draft] }));
+    }
+    setAutoFilterPopover(null);
+    setAutoFilterEnabled(true);
+    setStatus(`AutoFilter applied to ${colIndexToLetter(pop.col)}`);
+  }
+
+  function clearAllAutoFilters() {
+    setAutoFilterModel({});
+    setAutoFilterPopover(null);
+    setQuickFilter("");
+    gridApiRef.current?.setFilterModel?.(null);
+  }
+
+  function selectColumnRange(anchorCol: number, focusCol: number) {
+    if (appMode === "workbook" && activeSheet.loaded === false) return;
+    const maxRow = Math.max(0, rows.length - 1);
+    const maxCol = Math.max(0, columns.length - 1);
+    const a = Math.max(0, Math.min(maxCol, anchorCol));
+    const f = Math.max(0, Math.min(maxCol, focusCol));
+    const c1 = Math.min(a, f);
+    const c2 = Math.max(a, f);
+    setSelectionKind("columns");
+    setAnchorCell({ row: 0, col: a });
+    setSelectionRange({ r1: 0, c1, r2: maxRow, c2 });
+    setCtrlAArmed(null);
+    const activeRow = Math.max(0, Math.min(maxRow, activeCellPos.row));
+    updateBarForCell(activeRow, f);
+    setStatus(c1 === c2
+      ? `Selected column ${colIndexToLetter(c1)} (${maxRow + 1} row${maxRow === 0 ? "" : "s"})`
+      : `Selected columns ${colIndexToLetter(c1)}:${colIndexToLetter(c2)} (${maxRow + 1} rows)`);
+  }
+
+  function selectRowRange(anchorRow: number, focusRow: number) {
+    if (appMode === "workbook" && activeSheet.loaded === false) return;
+    const maxRow = Math.max(0, rows.length - 1);
+    const maxCol = Math.max(0, columns.length - 1);
+    const a = Math.max(0, Math.min(maxRow, anchorRow));
+    const f = Math.max(0, Math.min(maxRow, focusRow));
+    const r1 = Math.min(a, f);
+    const r2 = Math.max(a, f);
+    setSelectionKind("rows");
+    setAnchorCell({ row: a, col: 0 });
+    setSelectionRange({ r1, c1: 0, r2, c2: maxCol });
+    setCtrlAArmed(null);
+    const activeCol = Math.max(0, Math.min(maxCol, activeCellPos.col));
+    updateBarForCell(f, activeCol);
+    setStatus(r1 === r2
+      ? `Selected row ${r1 + activeSheet.offset + 1} (${maxCol + 1} column${maxCol === 0 ? "" : "s"})`
+      : `Selected rows ${r1 + activeSheet.offset + 1}:${r2 + activeSheet.offset + 1} (${maxCol + 1} columns)`);
+  }
+
+  function setCtrlAArmed(value: { sheetIdx: number; rectKey: string } | null) {
+    ctrlAArmedRef.current = value;
+  }
+
   function selectCurrentColumn() {
     if (appMode === "workbook" && activeSheet.loaded === false) return;
-    const col = activeCellPos.col;
-    const maxRow = Math.max(0, rows.length - 1);
-    setAnchorCell({ row: 0, col });
-    setSelectionRange({ r1: 0, c1: col, r2: maxRow, c2: col });
-    setStatus(`Selected column ${colIndexToLetter(col)} (${maxRow + 1} row${maxRow === 0 ? "" : "s"})`);
+    const anchorCol = selectionKind === "columns" && anchorCell ? anchorCell.col : activeCellPos.col;
+    selectColumnRange(anchorCol, activeCellPos.col);
   }
 
   function selectCurrentRow() {
     if (appMode === "workbook" && activeSheet.loaded === false) return;
-    const row = activeCellPos.row;
-    const maxCol = Math.max(0, columns.length - 1);
-    setAnchorCell({ row, col: 0 });
-    setSelectionRange({ r1: row, c1: 0, r2: row, c2: maxCol });
-    setStatus(`Selected row ${row + activeSheet.offset + 1} (${maxCol + 1} column${maxCol === 0 ? "" : "s"})`);
+    const anchorRow = selectionKind === "rows" && anchorCell ? anchorCell.row : activeCellPos.row;
+    selectRowRange(anchorRow, activeCellPos.row);
   }
 
   function selectAllCells() {
     if (appMode === "workbook" && activeSheet.loaded === false) return;
     const maxRow = Math.max(0, rows.length - 1);
     const maxCol = Math.max(0, columns.length - 1);
+    setSelectionKind("all");
     setAnchorCell({ row: 0, col: 0 });
     setSelectionRange({ r1: 0, c1: 0, r2: maxRow, c2: maxCol });
+    setCtrlAArmed(null);
     setStatus(`Selected all cells (${maxRow + 1} × ${maxCol + 1})`);
+  }
+
+  function selectCurrentRegionOrAll() {
+    if (appMode === "workbook" && activeSheet.loaded === false) return;
+    const maxRow = Math.max(0, rows.length - 1);
+    const maxCol = Math.max(0, columns.length - 1);
+    const region = detectCurrentRegion(rows, activeSheet.edits, activeCellPos.row, activeCellPos.col, rows.length, columns.length);
+    const clamped = {
+      r1: Math.max(0, Math.min(maxRow, region.r1)),
+      c1: Math.max(0, Math.min(maxCol, region.c1)),
+      r2: Math.max(0, Math.min(maxRow, region.r2)),
+      c2: Math.max(0, Math.min(maxCol, region.c2)),
+    };
+    const rectKey = `${clamped.r1}_${clamped.c1}_${clamped.r2}_${clamped.c2}`;
+    if (ctrlAArmedRef.current && ctrlAArmedRef.current.sheetIdx === activeSheetIdx && ctrlAArmedRef.current.rectKey === rectKey) {
+      selectAllCells();
+      return;
+    }
+    setSelectionKind("cells");
+    setAnchorCell({ row: clamped.r1, col: clamped.c1 });
+    const single = clamped.r1 === clamped.r2 && clamped.c1 === clamped.c2;
+    setSelectionRange(single ? null : clamped);
+    setCtrlAArmed({ sheetIdx: activeSheetIdx, rectKey });
+    if (!single) updateBarForCell(clamped.r1, clamped.c1);
+    setStatus(`Selected current region ${refFromRect({ ...clamped, r1: clamped.r1 + activeSheet.offset, r2: clamped.r2 + activeSheet.offset })} — press Ctrl+A again for the entire sheet`);
   }
 
   function fillSelectionFromInput() {
@@ -8125,6 +8601,8 @@ export default function App() {
       e.preventDefault();
       setContextMenu(null);
       setSelectionRange(null);
+      setSelectionKind("cells");
+      setCtrlAArmed(null);
       setAnchorCell(null);
       if (formatPainter) setFormatPainter(null);
       if (endModeRef.current) {
@@ -8168,7 +8646,7 @@ export default function App() {
       if (key === "Home") { e.preventDefault(); selectCell(0, 0, shift); return; }
       if (key === "End") { e.preventDefault(); const last = lastUsedCell(); selectCell(last.row, last.col, shift); return; }
       if (key === " " || code === "Space") { e.preventDefault(); selectCurrentColumn(); return; }
-      if (lower === "a") { e.preventDefault(); selectAllCells(); return; }
+      if (lower === "a") { e.preventDefault(); selectCurrentRegionOrAll(); return; }
 
       if (shift) {
         if (code === "Digit1" || key === "!") { e.preventDefault(); updateActiveCellStyle({ numFmt: "comma", decimals: 2 }); return; }
@@ -9153,7 +9631,8 @@ export default function App() {
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Multi-level custom sort" onClick={() => setShowMultiSortDialog(true)} disabled={busy}><Icon name="multi-sort" size={15} /><span className="ribbon-btn-label">Custom Sort…</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="What-If Analysis: Goal Seek" onClick={() => { setGoalSeekSetRef(activeCellRef); setGoalSeekTarget("0"); setShowGoalSeekDialog(true); }} disabled={busy}><Icon name="goal-seek" size={15} /><span className="ribbon-btn-label">Goal Seek…</span></button>
               <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear current sort" onClick={() => { if (appMode === "workbook") setStatus("Workbook rows are sorted in place — use Undo to restore order"); else void runPage(0, limit, activeSheet.sql, null); }} disabled={busy || (appMode !== "workbook" && !activeSheet.sort)}><Icon name="clear" size={15} /><span className="ribbon-btn-label">Clear Sort</span></button>
-              <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear filters" onClick={() => { setQuickFilter(""); gridApiRef.current?.setFilterModel?.(null); }} disabled={busy}><Icon name="filter" size={15} /><span className="ribbon-btn-label">Clear Filters</span></button>
+              <button type="button" className={`ribbon-btn ribbon-label-visible${autoFilterEnabled ? " is-active" : ""}`} title="Toggle AutoFilter arrows in the data header row" onClick={() => { setAutoFilterEnabled((v) => { const next = !v; if (!next) { setAutoFilterModel({}); setAutoFilterPopover(null); setStatus("AutoFilter off"); } else { setStatus("AutoFilter on — use the arrows in the header row"); } return next; }); }} disabled={busy}><Icon name="filter" size={15} /><span className="ribbon-btn-label">AutoFilter</span></button>
+              <button type="button" className="ribbon-btn ribbon-label-visible" title="Clear filters" onClick={clearAllAutoFilters} disabled={busy}><Icon name="filter" size={15} /><span className="ribbon-btn-label">Clear Filters</span></button>
               <label className="ribbon-control data-filter-field" title="Quick filter"><Icon name="search" size={14} /><input className="data-filter-input" type="text" aria-label="Filter" value={quickFilter} onChange={(e) => setQuickFilter(e.target.value)} placeholder="Filter..." /></label>
             </RibbonGroup>
             <RibbonGroup label="Data Tools" className="data-tools">
@@ -9211,7 +9690,7 @@ export default function App() {
               <label className="ribbon-check" title="Show schema bar"><Icon name="database" size={15} /><input type="checkbox" checked={showSchemaBar} onChange={(e) => setShowSchemaBar(e.target.checked)} /><span>Schema Bar</span></label>
               <label className="ribbon-check" title="Show banded rows"><Icon name="banded-rows" size={15} /><input type="checkbox" checked={bandedRows} onChange={(e) => setBandedRows(e.target.checked)} /><span>Banded Rows</span></label>
               <label className="ribbon-check" title="Show formulas in cells (Ctrl+`)"><Icon name="show-formulas" size={15} /><input type="checkbox" checked={showFormulas} onChange={(e) => setShowFormulas(e.target.checked)} /><span>Formulas</span></label>
-              <label className="ribbon-check" title={activeSheetVisualCount > 0 ? "Show embedded charts and images from this sheet" : "This sheet has no embedded charts or images"} style={{ opacity: activeSheetVisualCount > 0 ? 1 : 0.5 }}><Icon name="image" size={15} /><input type="checkbox" checked={showEmbeddedVisuals && activeSheetVisualCount > 0} disabled={activeSheetVisualCount === 0} onChange={(e) => { setShowEmbeddedVisuals(e.target.checked); if (e.target.checked) setEmbeddedVisualsCollapsed(false); }} /><span>Charts &amp; Images{activeSheetVisualCount > 0 ? ` (${activeSheetVisualCount})` : ""}</span></label>
+              <label className="ribbon-check" title={activeSheetVisualCount > 0 ? "Show embedded charts and images from this sheet" : "This sheet has no embedded charts or images"} style={{ opacity: activeSheetVisualCount > 0 ? 1 : 0.5 }}><Icon name="image" size={15} /><input type="checkbox" checked={showEmbeddedVisuals && activeSheetVisualCount > 0} disabled={activeSheetVisualCount === 0} onChange={(e) => { setShowEmbeddedVisuals(e.target.checked); if (e.target.checked) setEmbeddedVisualsCollapsed(true); }} /><span>Charts &amp; Images{activeSheetVisualCount > 0 ? ` (${activeSheetVisualCount})` : ""}</span></label>
             </RibbonGroup>
             <RibbonGroup label="Freeze Panes" className="view-freeze">
               <button type="button" className={`ribbon-btn ribbon-label-visible${freezeRows === 1 && freezeCols === 0 ? " is-active" : ""}`} title="Freeze top row" onClick={() => { setFreezePane(0, freezeRows === 1 && freezeCols === 0 ? 0 : 1); setStatus(freezeRows === 1 && freezeCols === 0 ? "Unfroze top row" : "Froze top row"); }}><Icon name="freeze-row" size={15} /><span className="ribbon-btn-label">Freeze Top Row</span></button>
@@ -10272,7 +10751,7 @@ export default function App() {
       )}
 
       <div className="app-main" style={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden", background: "#ffffff" }}>
-        <div className="grid-wrap" ref={gridWrapRef} style={{ flex: 1, minWidth: 0, minHeight: 0, position: "relative", background: "#ffffff" }} onContextMenu={(e) => {
+        <div className="grid-wrap" ref={gridWrapRef} style={{ flex: 1, minWidth: 0, minHeight: 0, position: "relative", background: "#ffffff" }} onDoubleClick={handleGridDoubleClick} onContextMenu={(e) => {
           // fallback: show menu at pointer if we have an active cell
           if ((e.target as HTMLElement)?.closest?.(".ag-root") && !(e.target as HTMLElement)?.closest?.(".ag-cell")) {
             e.preventDefault();
@@ -10315,6 +10794,17 @@ export default function App() {
               getRowStyle={getRowStyle}
               getRowHeight={getRowHeight}
               onCellClicked={handleCellClicked}
+              onCellMouseDown={(e) => {
+                const colId = e.column?.getColId?.();
+                if (colId !== "__rowIndex") return;
+                const rowIdx = gridRowIndex(e.node) ?? e.rowIndex;
+                if (rowIdx != null) {
+                  const shift = (e.event as MouseEvent | undefined)?.shiftKey;
+                  const anchorRow = shift && selectionKind === "rows" && anchorCell ? anchorCell.row : (shift && selectionRange ? selectionRange.r1 : rowIdx);
+                  selectRowRange(anchorRow, rowIdx);
+                  startRowHeaderDrag(anchorRow);
+                }
+              }}
               onCellFocused={handleGridCellFocused}
               onCellEditingStarted={handleCellEditingStarted}
               onCellEditingStopped={handleCellEditingStopped}
@@ -10337,6 +10827,8 @@ export default function App() {
                   const rawVal = key in activeSheet.edits ? activeSheet.edits[key] : norm.rows[rowIdx]?.[colIdx];
                   setAnchorCell({ row: rowIdx, col: colIdx });
                   setSelectionRange(null);
+                  setSelectionKind("cells");
+                  setCtrlAArmed(null);
                   setActiveCellPos({ row: rowIdx, col: colIdx });
                   setActiveCellRef(`${colIndexToLetter(colIdx)}${rowIdx + activeSheet.offset + 1}`);
                   setActiveCellPreview(formula ? String(formula) : formatCellValue(rawVal, meta));
@@ -10613,6 +11105,7 @@ export default function App() {
               key={`${s.name}-${idx}`}
               type="button"
               onClick={() => {
+                setTabTooltip(null);
                 if (appMode === "workbook") {
                   selectSheet(idx);
                   if (s.loaded !== false) {
@@ -10659,7 +11152,13 @@ export default function App() {
                 e.stopPropagation();
                 setSheetTabMenu({ x: e.clientX, y: Math.max(8, e.clientY - 210), idx });
               }}
-              title="Double-click to rename · Right-click for tab color & options"
+              aria-label={`Sheet ${s.name}. Double-click to rename, right-click for options`}
+              onMouseEnter={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                setTabTooltip({ left: Math.max(8, Math.min(window.innerWidth - 300, r.left)), top: Math.max(8, r.top - 30), text: "Double-click to rename · Right-click for tab color & options" });
+              }}
+              onMouseLeave={() => setTabTooltip(null)}
+              onBlur={() => setTabTooltip(null)}
               data-sheet-tab-index={idx}
               style={{ height: 24, padding: "0 10px", borderLeft: "1px solid " + (activeSheetIdx === idx ? BORDER_STRONG : "transparent"), borderRight: "1px solid " + (activeSheetIdx === idx ? BORDER_STRONG : "transparent"), borderTop: s.tabColor ? `2px solid ${s.tabColor}` : "none", borderBottom: activeSheetIdx === idx ? `2px solid ${s.tabColor || t.accent}` : s.tabColor ? `2px solid ${s.tabColor}66` : "2px solid transparent", background: activeSheetIdx === idx ? "#ffffff" : s.tabColor ? `${s.tabColor}18` : "#f8f8f8", fontWeight: activeSheetIdx === idx ? 600 : 400, color: activeSheetIdx === idx ? (s.tabColor || t.accent) : "#444", cursor: "pointer", fontSize: 11, borderRadius: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
             >
@@ -10751,6 +11250,66 @@ export default function App() {
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{status}</span>
         </span>
       </div>
+
+      {tabTooltip && (
+        <div className="sheet-tab-tooltip" role="tooltip" style={{ position: "fixed", left: tabTooltip.left, top: tabTooltip.top, zIndex: 230, pointerEvents: "none" }}>
+          {tabTooltip.text}
+        </div>
+      )}
+
+      {autoFilterPopover && (
+        <div
+          className="autofilter-popover"
+          role="dialog"
+          aria-label={`AutoFilter ${colIndexToLetter(autoFilterPopover.col)}`}
+          style={{ position: "fixed", left: autoFilterPopover.left, top: autoFilterPopover.top, zIndex: 220, width: 230, maxHeight: 306, background: "#ffffff", border: `1px solid ${BORDER_STRONG}`, borderRadius: 4, boxShadow: "0 6px 18px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", overflow: "hidden" }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ padding: "6px 8px", borderBottom: `1px solid ${BORDER}`, fontSize: 11.5, fontWeight: 600, color: "#323130" }}>
+            AutoFilter · {colIndexToLetter(autoFilterPopover.col)}
+          </div>
+          <div style={{ padding: 6, borderBottom: `1px solid ${BORDER}` }}>
+            <input
+              type="text"
+              autoFocus
+              aria-label="Search filter values"
+              placeholder="Search values..."
+              value={autoFilterPopover.search}
+              onChange={(e) => setAutoFilterPopover((p) => p ? { ...p, search: e.target.value } : p)}
+              style={{ width: "100%", padding: "4px 6px", fontSize: 11.5, border: `1px solid ${BORDER_STRONG}`, borderRadius: 3 }}
+            />
+            <div style={{ display: "flex", gap: 4, marginTop: 5 }}>
+              <button type="button" style={{ ...ribbonBtnStyle, fontSize: 10.5, padding: "2px 6px" }} onClick={() => setAutoFilterPopover((p) => p ? { ...p, draft: [...p.allValues] } : p)}>Select All</button>
+              <button type="button" style={{ ...ribbonBtnStyle, fontSize: 10.5, padding: "2px 6px" }} onClick={() => setAutoFilterPopover((p) => p ? { ...p, draft: [] } : p)}>Clear</button>
+            </div>
+          </div>
+          <div style={{ overflowY: "auto", padding: "4px 6px", flex: 1, minHeight: 80, maxHeight: 160 }}>
+            {autoFilterPopover.allValues
+              .filter((v) => !autoFilterPopover.search.trim() || v.toLowerCase().includes(autoFilterPopover.search.trim().toLowerCase()))
+              .map((v) => {
+                const checked = autoFilterPopover.draft.includes(v);
+                return (
+                  <label key={v || "(blank)"} style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 1px", fontSize: 11.5, color: "#323130", cursor: "pointer", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => setAutoFilterPopover((p) => {
+                        if (!p) return p;
+                        const draft = e.target.checked ? [...new Set([...p.draft, v])] : p.draft.filter((x) => x !== v);
+                        return { ...p, draft };
+                      })}
+                    />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} title={v}>{v === "" ? "(blank)" : v}</span>
+                  </label>
+                );
+              })}
+          </div>
+          <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", padding: 6, borderTop: `1px solid ${BORDER}` }}>
+            <button type="button" style={{ ...ribbonBtnStyle, fontSize: 11 }} onClick={() => setAutoFilterPopover(null)}>Cancel</button>
+            <button type="button" style={{ ...ribbonBtnStyle, fontSize: 11, background: t.accent, color: "#fff", borderColor: t.accent }} onClick={applyAutoFilterPopover}>OK</button>
+          </div>
+        </div>
+      )}
 
       {showFormatCells && (
         <div className="format-cells-backdrop" style={{ position: "fixed", inset: 0, zIndex: 205, background: "rgba(0,0,0,0.32)", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setShowFormatCells(false)}>
