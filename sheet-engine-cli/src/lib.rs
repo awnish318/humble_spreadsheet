@@ -438,6 +438,14 @@ pub struct WorkbookSummary {
     pub compatibility_warnings: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbookOpenData {
+    pub summary: WorkbookSummary,
+    pub sheet_index: usize,
+    pub sheet: SheetData,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartSeriesData {
@@ -4117,6 +4125,85 @@ pub fn read_workbook_sheet(
         } else {
             Err(format!("Sheet index {sheet_index} is out of range").into())
         }
+    } else {
+        Err("Multi-sheet read supports .xlsx/.xlsm/.xls/.ods (use read_spreadsheet for CSV)".into())
+    }
+}
+
+pub fn read_workbook_open(
+    path: &str,
+    sheet_index: Option<usize>,
+) -> Result<WorkbookOpenData, Box<dyn Error + Send + Sync>> {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".xlsx") || lower.ends_with(".xlsm") {
+        let file = File::open(path)?;
+        let mut zip = zip::ZipArchive::new(file)?;
+        let mut compatibility_warnings = detect_xlsx_compatibility_warnings(&mut zip);
+        if lower.ends_with(".xlsm")
+            && !compatibility_warnings
+                .iter()
+                .any(|warning| warning.to_ascii_lowercase().contains("macro"))
+        {
+            compatibility_warnings.push(
+                "Macro-enabled workbook (.xlsm): saving here converts it to .xlsx without macros."
+                    .to_string(),
+            );
+        }
+        let index = read_xlsx_index(&mut zip);
+        if index.entries.is_empty() {
+            return Err("Workbook has no sheets".into());
+        }
+        let active_sheet_index = index.active_sheet.min(index.entries.len() - 1);
+        let target = sheet_index.unwrap_or(active_sheet_index).min(index.entries.len() - 1);
+        let (name, part) = index
+            .entries
+            .get(target)
+            .cloned()
+            .ok_or_else(|| format!("Sheet index {target} is out of range"))?;
+        let dxfs = read_xlsx_dxfs(&mut zip);
+        let mut extras = read_xlsx_sheet_extras(&mut zip, &part, &dxfs);
+        apply_xlsx_print_overrides(&mut extras, &index, target);
+        let sheet_names: Vec<String> = index.entries.iter().map(|(n, _)| n.clone()).collect();
+        let named_ranges = index.named_ranges.clone();
+        drop(zip);
+        let mut workbook: Xlsx<_> = open_workbook(path)?;
+        let sheet = build_xlsx_sheet(&mut workbook, &name, extras)?;
+        Ok(WorkbookOpenData {
+            summary: WorkbookSummary {
+                sheets: sheet_names,
+                named_ranges,
+                active_sheet_index,
+                compatibility_warnings,
+            },
+            sheet_index: target,
+            sheet,
+        })
+    } else if lower.ends_with(".xls") || lower.ends_with(".ods") {
+        let workbook = open_workbook_auto(path)?;
+        let sheets = workbook.sheet_names().to_owned();
+        if sheets.is_empty() {
+            return Err("Workbook has no sheets".into());
+        }
+        let target = sheet_index.unwrap_or(0).min(sheets.len() - 1);
+        // For legacy formats we still parse via the existing path.
+        let mut all = read_other_workbook_sheets(path)?;
+        let sheet = if target < all.len() {
+            all.swap_remove(target)
+        } else {
+            return Err(format!("Sheet index {target} is out of range").into());
+        };
+        let named_ranges = Vec::new();
+        let compatibility_warnings = legacy_format_warnings(path);
+        Ok(WorkbookOpenData {
+            summary: WorkbookSummary {
+                sheets,
+                named_ranges,
+                active_sheet_index: 0,
+                compatibility_warnings,
+            },
+            sheet_index: target,
+            sheet,
+        })
     } else {
         Err("Multi-sheet read supports .xlsx/.xlsm/.xls/.ods (use read_spreadsheet for CSV)".into())
     }

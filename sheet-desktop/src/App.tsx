@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { AgGridReact } from "ag-grid-react";
+import { AgGridReact, useGridCellEditor, type CustomCellEditorProps } from "ag-grid-react";
 import {
   AllCommunityModule,
   ModuleRegistry,
   themeQuartz,
   type CellClickedEvent,
+  type CellEditingStartedEvent,
+  type CellEditingStoppedEvent,
+  type CellFocusedEvent,
   type CellValueChangedEvent,
   type ColDef,
 } from "ag-grid-community";
@@ -118,6 +121,105 @@ import {
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
+const SHEET_FONT_FAMILY = '"Segoe UI", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
+const SHEET_CELL_HORIZONTAL_PADDING = 4;
+
+let measureCanvasCtx: CanvasRenderingContext2D | null = null;
+function measureSheetTextWidth(text: string, font: string): number {
+  if (typeof document === "undefined") return text.length * 7;
+  if (!measureCanvasCtx) measureCanvasCtx = document.createElement("canvas").getContext("2d");
+  if (!measureCanvasCtx) return text.length * 7;
+  measureCanvasCtx.font = font;
+  return measureCanvasCtx.measureText(text).width;
+}
+
+function wrappedTextLineCount(text: string, maxWidth: number, font: string): number {
+  const width = Math.max(1, maxWidth);
+  let lines = 0;
+  for (const paragraph of text.split(/\r?\n/)) {
+    lines += 1;
+    if (!paragraph) continue;
+    let line = "";
+    const tokens = paragraph.match(/\S+\s*/g) ?? [];
+    for (const token of tokens) {
+      const candidate = line ? line + token : token;
+      if (measureSheetTextWidth(candidate.trimEnd(), font) <= width) {
+        line = candidate;
+        continue;
+      }
+      if (line.trim()) lines += 1;
+      line = token.trimStart();
+      if (measureSheetTextWidth(line.trimEnd(), font) <= width) continue;
+      // CSS overflow-wrap:anywhere lets an overlong word continue on the next line.
+      let chunk = "";
+      for (const ch of line) {
+        if (chunk && measureSheetTextWidth(chunk + ch, font) > width) {
+          lines += 1;
+          chunk = ch;
+        } else {
+          chunk += ch;
+        }
+      }
+      line = chunk;
+    }
+  }
+  return Math.max(1, lines);
+}
+
+type SheetCellEditorProps = CustomCellEditorProps & {
+  editorInitialText?: string;
+  onEditorDraft?: (value: string) => void;
+};
+
+// Inline editor for double-click/F2 edits. Seeding it with the formula text (rather
+// than AG Grid's cached display value) prevents editing a formula cell from silently
+// replacing its formula, and keeps the formula bar in sync while typing.
+function SheetCellEditor(props: SheetCellEditorProps) {
+  const initialText = props.editorInitialText ?? (
+    props.initialValue === null || props.initialValue === undefined ? "" : String(props.initialValue)
+  );
+  const [text, setText] = useState(initialText);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const initializedRef = useRef(false);
+  const onValueChangeRef = useRef(props.onValueChange);
+  onValueChangeRef.current = props.onValueChange;
+  const onEditorDraftRef = useRef(props.onEditorDraft);
+  onEditorDraftRef.current = props.onEditorDraft;
+  useGridCellEditor({
+    focusIn: () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    },
+  });
+  useEffect(() => {
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+    onValueChangeRef.current?.(initialText);
+    onEditorDraftRef.current?.(initialText);
+    inputRef.current?.focus();
+    inputRef.current?.select();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <input
+      ref={inputRef}
+      type="text"
+      className="ag-input-field-input ag-text-field-input ag-input-frameless sheet-cell-editor-input"
+      value={text}
+      autoFocus
+      autoComplete="off"
+      spellCheck={false}
+      onFocus={(e) => e.currentTarget.select()}
+      onChange={(e) => {
+        const next = e.target.value;
+        setText(next);
+        onValueChangeRef.current?.(next);
+        onEditorDraftRef.current?.(next);
+      }}
+    />
+  );
+}
+
 function gridRowIndex(node: any): number | undefined {
   if (!node) return undefined;
   const dataIdx = node.data?.__sheetRowIdx;
@@ -164,6 +266,7 @@ type CellStyleMeta = {
   borderLeft?: boolean;
   indent?: number;
   rotation?: number;
+  shrink?: boolean;
   locked?: boolean;
   fontFamily?: string;
   fontSize?: number;
@@ -831,12 +934,13 @@ function formatResultPreview(columns: ColumnMeta[], rows: unknown[][], totalRows
 
 function toNumericCellValue(cell: unknown, hasNumberFormat = false): number | null {
   if (typeof cell === "number") return Number.isFinite(cell) ? cell : null;
-  if (typeof cell === "string" && hasNumberFormat) {
+  if (typeof cell === "string") {
     const trimmed = cell.trim();
-    if (trimmed !== "" && /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(trimmed)) {
-      const n = Number(trimmed);
-      if (Number.isFinite(n)) return n;
-    }
+    if (trimmed === "" || !/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(trimmed)) return null;
+    // Preserve identifiers such as "00123" as text unless the cell explicitly carries a numeric format.
+    if (!hasNumberFormat && /^[-+]?0\d/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
   }
   return null;
 }
@@ -896,7 +1000,7 @@ function formatCellValue(cell: unknown, meta?: CellStyleMeta): string {
       case "time":
         return formatExcelTime(num);
       default:
-        return Number.isInteger(num) ? num.toLocaleString() : num.toLocaleString(undefined, { maximumFractionDigits: 4 });
+        return num.toLocaleString(undefined, { maximumFractionDigits: 4, useGrouping: false });
     }
   }
   if (meta?.numFmt === "date" && typeof cell === "string") {
@@ -2318,6 +2422,8 @@ export default function App() {
   const [gridEpoch, setGridEpoch] = useState(0);
   const freezeRowMetaRef = useRef({ freezeRows, hiddenRows: activeSheet.hiddenRows || [], rowHeights: activeSheet.rowHeights || {} });
   freezeRowMetaRef.current = { freezeRows, hiddenRows: activeSheet.hiddenRows || [], rowHeights: activeSheet.rowHeights || {} };
+  const rowAutoHeightCtxRef = useRef<any>(null);
+  const rowAutoHeightCacheRef = useRef<{ deps: unknown[]; map: Map<number, number> }>({ deps: [], map: new Map() });
   const rawResult = activeSheet.data;
   function setRawResult(data: unknown) {
     const idx0 = activeSheetIdxRef.current;
@@ -2658,6 +2764,7 @@ export default function App() {
   const [sheetTabScroll, setSheetTabScroll] = useState({ left: false, right: false });
   const activeCellPosRef = useRef(activeCellPos);
   activeCellPosRef.current = activeCellPos;
+  const inlineDraftRef = useRef<{ row: number; col: number; value: string } | null>(null);
   const endModeRef = useRef(false);
   const endModeTimerRef = useRef<number | null>(null);
   const skipFormulaEnterRef = useRef(false);
@@ -5132,32 +5239,64 @@ export default function App() {
     let lazySheetCount = 0;
 
     if (lower.endsWith(".xlsx") || lower.endsWith(".xlsm") || lower.endsWith(".xls") || lower.endsWith(".ods")) {
-      const summary = await invoke<WorkbookSummary | WorkbookSheetData[]>("read_workbook_summary", { path: targetPath });
+      // One Rust call: parse workbook index once and return summary + active sheet.
+      // This avoids a second zip/XML parse on open (important for large xlsm workbooks).
+      let opened: { summary: WorkbookSummary; sheetIndex: number; sheet: WorkbookSheetData } | null = null;
+      try {
+        opened = await invoke<{ summary: WorkbookSummary; sheetIndex: number; sheet: WorkbookSheetData }>("read_workbook_open", { path: targetPath, sheetIndex: null });
+      } catch {
+        // Backward-compatible fallback for older desktop binaries.
+        opened = null;
+      }
       if (loadSessionRef.current !== session) return;
-      const rawNames = Array.isArray(summary)
-        ? summary.map((s) => (typeof s === "string" ? s : String((s as any)?.name || "")))
-        : Array.isArray(summary?.sheets)
-        ? summary.sheets.map((s) => (typeof s === "string" ? s : String(s?.name || "")))
-        : [];
-      const names = rawNames.map((n) => n.trim()).filter(Boolean);
-      const sheetNames = names.length > 0 ? names : ["Sheet1"];
-      const rawActiveIdx = Array.isArray(summary) ? 0 : Number(summary?.activeSheetIndex);
-      initialSheetIdx = Number.isFinite(rawActiveIdx) ? Math.min(sheetNames.length - 1, Math.max(0, Math.floor(rawActiveIdx))) : 0;
-      const rawNamed = Array.isArray(summary) ? [] : Array.isArray(summary?.namedRanges) ? summary.namedRanges : [];
-      loadedNamedRanges = rawNamed
-        .map((n) => ({ name: String(n?.name || "").trim(), refersTo: String(n?.refersTo || "").trim().replace(/^=/, "") }))
-        .filter((n) => n.name && n.refersTo);
-      lazySheetCount = sheetNames.length;
-      setStatus(`Opening spreadsheet: ${targetPath} — loading "${sheetNames[initialSheetIdx]}" (${sheetNames.length} sheet${sheetNames.length === 1 ? "" : "s"})...`);
-      const firstData = await invoke<WorkbookSheetData>("read_workbook_sheet", { path: targetPath, index: initialSheetIdx });
-      if (loadSessionRef.current !== session) return;
-      const firstSheet = mapWorkbookSheetToState(firstData);
-      firstSheet.name = sheetNames[initialSheetIdx] || firstSheet.name;
-      const list: SheetState[] = sheetNames.map((name, idx) => (idx === initialSheetIdx ? firstSheet : makePlaceholderSheet(name)));
-      loadedSheets = recomputeLoadedWorkbookSheets(list, loadedNamedRanges);
-      const first = normalizeResult(loadedSheets[initialSheetIdx].data);
-      firstCols = first.columns;
-      firstRowsCount = first.totalRows;
+      if (opened) {
+        const summary = opened.summary;
+        const rawNames = Array.isArray(summary?.sheets) ? summary.sheets.map((s) => (typeof s === "string" ? s : String((s as any)?.name || ""))) : [];
+        const names = rawNames.map((n) => n.trim()).filter(Boolean);
+        const sheetNames = names.length > 0 ? names : ["Sheet1"];
+        const rawActiveIdx = Number(opened?.sheetIndex ?? summary?.activeSheetIndex);
+        initialSheetIdx = Number.isFinite(rawActiveIdx) ? Math.min(sheetNames.length - 1, Math.max(0, Math.floor(rawActiveIdx))) : 0;
+        const rawNamed = Array.isArray(summary?.namedRanges) ? summary.namedRanges : [];
+        loadedNamedRanges = rawNamed
+          .map((n) => ({ name: String((n as any)?.name || "").trim(), refersTo: String((n as any)?.refersTo || "").trim().replace(/^=/, "") }))
+          .filter((n) => n.name && n.refersTo);
+        lazySheetCount = sheetNames.length;
+        setStatus(`Opening spreadsheet: ${targetPath} — loading "${sheetNames[initialSheetIdx]}" (${sheetNames.length} sheet${sheetNames.length === 1 ? "" : "s"})...`);
+        const firstSheet = mapWorkbookSheetToState(opened.sheet);
+        firstSheet.name = sheetNames[initialSheetIdx] || firstSheet.name;
+        const list: SheetState[] = sheetNames.map((name, idx) => (idx === initialSheetIdx ? firstSheet : makePlaceholderSheet(name)));
+        loadedSheets = recomputeLoadedWorkbookSheets(list, loadedNamedRanges);
+        const first = normalizeResult(loadedSheets[initialSheetIdx].data);
+        firstCols = first.columns;
+        firstRowsCount = first.totalRows;
+      } else {
+        const summary = await invoke<WorkbookSummary | WorkbookSheetData[]>("read_workbook_summary", { path: targetPath });
+        if (loadSessionRef.current !== session) return;
+        const rawNames = Array.isArray(summary)
+          ? summary.map((s) => (typeof s === "string" ? s : String((s as any)?.name || "")))
+          : Array.isArray(summary?.sheets)
+          ? summary.sheets.map((s) => (typeof s === "string" ? s : String((s as any)?.name || "")))
+          : [];
+        const names = rawNames.map((n) => n.trim()).filter(Boolean);
+        const sheetNames = names.length > 0 ? names : ["Sheet1"];
+        const rawActiveIdx = Array.isArray(summary) ? 0 : Number(summary?.activeSheetIndex);
+        initialSheetIdx = Number.isFinite(rawActiveIdx) ? Math.min(sheetNames.length - 1, Math.max(0, Math.floor(rawActiveIdx))) : 0;
+        const rawNamed = Array.isArray(summary) ? [] : Array.isArray((summary as any)?.namedRanges) ? (summary as any).namedRanges : [];
+        loadedNamedRanges = rawNamed
+          .map((n: any) => ({ name: String(n?.name || "").trim(), refersTo: String(n?.refersTo || "").trim().replace(/^=/, "") }))
+          .filter((n: any) => n.name && n.refersTo);
+        lazySheetCount = sheetNames.length;
+        setStatus(`Opening spreadsheet: ${targetPath} — loading "${sheetNames[initialSheetIdx]}" (${sheetNames.length} sheet${sheetNames.length === 1 ? "" : "s"})...`);
+        const firstData = await invoke<WorkbookSheetData>("read_workbook_sheet", { path: targetPath, index: initialSheetIdx });
+        if (loadSessionRef.current !== session) return;
+        const firstSheet = mapWorkbookSheetToState(firstData);
+        firstSheet.name = sheetNames[initialSheetIdx] || firstSheet.name;
+        const list: SheetState[] = sheetNames.map((name, idx) => (idx === initialSheetIdx ? firstSheet : makePlaceholderSheet(name)));
+        loadedSheets = recomputeLoadedWorkbookSheets(list, loadedNamedRanges);
+        const first = normalizeResult(loadedSheets[initialSheetIdx].data);
+        firstCols = first.columns;
+        firstRowsCount = first.totalRows;
+      }
     } else {
       const res = await invoke<QueryPageResult>("read_spreadsheet", { path: targetPath });
       if (loadSessionRef.current !== session) return;
@@ -5825,8 +5964,7 @@ export default function App() {
     }
     if (e.key === "Escape") {
       e.preventDefault();
-      setCellInput(committedCellInput);
-      setFormulaResult(committedFormula ? `${committedFormula}  ->  ${activeCellPreview}` : null);
+      syncFormulaBarFromLatest(activeCellPosRef.current.row, activeCellPosRef.current.col);
       e.currentTarget.blur();
       setStatus("Edit cancelled");
       return;
@@ -5893,6 +6031,109 @@ export default function App() {
         setStatus(`Applied format to ${colIndexToLetter(colIdx)}${rowIdx + activeSheet.offset + 1}`);
       }
     }
+  }
+
+  function isGridEditing(): boolean {
+    const api = gridApiRef.current;
+    if (!api) return false;
+    try {
+      return (api.getEditingCells?.().length ?? 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function cellEditorInitialText(row: number, col: number, fallback: unknown): string {
+    const formula = (activeSheet.formulas || {})[`${row}_${col}`];
+    if (formula) return String(formula);
+    return fallback === null || fallback === undefined ? "" : String(fallback);
+  }
+
+  function syncFormulaBarFromLatest(row: number, col: number) {
+    const sheet = sheetsRef.current[activeSheetIdxRef.current];
+    if (!sheet || sheet.loaded === false) return;
+    const key = `${row}_${col}`;
+    const norm = normalizeResult(sheet.data);
+    const raw = key in sheet.edits ? sheet.edits[key] : norm.rows[row]?.[col];
+    const formula = (sheet.formulas || {})[key];
+    const meta = sheet.styles?.[key];
+    setCellInput(formula ? formula : (raw === null || raw === undefined ? "" : String(raw)));
+    setActiveCellPreview(formula ? formula : formatCellValue(raw, meta));
+    setFormulaResult(formula ? `${formula}  ->  ${formatCellValue(raw, meta)}` : spillBannerForCell(key, raw, meta));
+  }
+
+  function handleGridCellFocused(e: CellFocusedEvent) {
+    if (appMode !== "workbook" || activeSheet.loaded === false) return;
+    if (e.rowIndex == null || !e.column) return;
+    const colId = typeof e.column === "string" ? e.column : e.column.getColId?.();
+    if (!colId || !colId.startsWith("c_")) return;
+    const colIdx = Number(colId.slice(2));
+    if (!Number.isFinite(colIdx)) return;
+    const api = gridApiRef.current;
+    const pinnedTop = (e as any).rowPinned === "top" || String((e as any).rowPinned || "").toLowerCase() === "top";
+    const node = pinnedTop
+      ? (api as any)?.getPinnedTopRow?.(e.rowIndex)
+      : api?.getDisplayedRowAtIndex?.(e.rowIndex);
+    let rowIdx: number | null = null;
+    const mapped = gridRowIndex(node);
+    if (mapped != null && Number.isFinite(mapped)) {
+      rowIdx = mapped;
+    } else {
+      const rowObj = (!pinnedTop ? (rowData[e.rowIndex] as Record<string, unknown> | undefined) : undefined);
+      const sr = Number(rowObj?.__sheetRowIdx);
+      rowIdx = Number.isFinite(sr) ? sr : e.rowIndex;
+    }
+    let targetCol = colIdx;
+    const merge = findMergeAt(activeSheet.merges || [], rowIdx, targetCol);
+    if (merge) {
+      rowIdx = merge.r1;
+      targetCol = merge.c1;
+    }
+    const pos = activeCellPosRef.current;
+    if (pos.row === rowIdx && pos.col === targetCol) return;
+    setAnchorCell({ row: rowIdx, col: targetCol });
+    setSelectionRange(null);
+    updateBarForCell(rowIdx, targetCol);
+  }
+
+  function handleCellEditingStarted(e: CellEditingStartedEvent) {
+    if (appMode !== "workbook") return;
+    const colId = e.column?.getColId?.();
+    if (!colId || !colId.startsWith("c_")) return;
+    const colIdx = Number(colId.slice(2));
+    const rowIdx = gridRowIndex(e.node);
+    if (rowIdx == null || !Number.isFinite(rowIdx) || !Number.isFinite(colIdx)) return;
+    let r = rowIdx;
+    let c = colIdx;
+    const merge = findMergeAt(activeSheet.merges || [], r, c);
+    if (merge) { r = merge.r1; c = merge.c1; }
+    const initialText = cellEditorInitialText(r, c, e.value);
+    inlineDraftRef.current = { row: r, col: c, value: initialText };
+    setAnchorCell({ row: r, col: c });
+    setSelectionRange(null);
+    setActiveCellPos({ row: r, col: c });
+    setActiveCellRef(`${colIndexToLetter(c)}${r + activeSheet.offset + 1}`);
+    setCellInput(initialText);
+    const meta = activeSheet.styles?.[`${r}_${c}`];
+    const formula = (activeSheet.formulas || {})[`${r}_${c}`];
+    setActiveCellPreview(formula ? formula : formatCellValue(e.value, meta));
+    setFormulaResult(null);
+  }
+
+  function handleCellEditingStopped(e: CellEditingStoppedEvent) {
+    const colId = e.column?.getColId?.();
+    const rowIdx = gridRowIndex(e.node);
+    inlineDraftRef.current = null;
+    if (!colId || !colId.startsWith("c_") || rowIdx == null) return;
+    const colIdx = Number(colId.slice(2));
+    if (!Number.isFinite(colIdx)) return;
+    window.setTimeout(() => {
+      const pos = activeCellPosRef.current;
+      if (pos.row !== rowIdx || pos.col !== colIdx) return;
+      if (document.activeElement === formulaInputRef.current) return;
+      if (isGridEditing()) return;
+      syncFormulaBarFromLatest(rowIdx, colIdx);
+    }, 0);
   }
 
   function handleCellValueChanged(e: CellValueChangedEvent) {
@@ -6003,6 +6244,35 @@ export default function App() {
       : baseColumns;
     return { rows: nextRows, columns: nextColumns };
   }, [baseRows, baseColumns, activeSheet.edits, activeSheet.formulas]);
+  {
+    const deps = [
+      activeSheetIdx,
+      activeSheet.styles,
+      activeSheet.edits,
+      activeSheet.formulas,
+      activeSheet.colWidths,
+      activeSheet.rowHeights,
+      activeSheet.hiddenRows,
+      activeSheet.merges,
+      columns,
+      rows,
+      showFormulas,
+    ];
+    const prev = rowAutoHeightCacheRef.current.deps;
+    if (prev.length !== deps.length || deps.some((d, i) => d !== prev[i])) {
+      rowAutoHeightCacheRef.current = { deps, map: new Map() };
+    }
+    rowAutoHeightCtxRef.current = {
+      styles: activeSheet.styles,
+      edits: activeSheet.edits,
+      formulas: activeSheet.formulas || {},
+      colWidths: activeSheet.colWidths || {},
+      merges: activeSheet.merges || [],
+      columns,
+      rows,
+      showFormulas,
+    };
+  }
   const currentPage = Math.floor(activeSheet.offset / limit) + 1;
   const totalPages = totalRows !== null ? Math.max(1, Math.ceil(totalRows / limit)) : null;
   const isLastPage = totalRows !== null ? activeSheet.offset + limit >= totalRows : rows.length < limit;
@@ -6727,6 +6997,7 @@ export default function App() {
         rowBorder: showGridlines,
         wrapperBorderRadius: 0,
         spacing: 4,
+        fontFamily: SHEET_FONT_FAMILY,
       }),
     [showGridlines, t.accent]
   );
@@ -6743,6 +7014,7 @@ export default function App() {
       filter: false,
       editable: false,
       resizable: true,
+      cellDataType: false,
       valueGetter: (params) => { const r = gridRowIndex(params.node); return r != null ? activeSheet.offset + r + 1 : ""; },
       cellStyle: { backgroundColor: "#f3f2f1", color: "#605e5c", textAlign: "right", fontSize: "11px", borderRight: "1px solid #c8c6c4" },
     };
@@ -6766,6 +7038,7 @@ export default function App() {
         sortable: true,
         resizable: true,
         filter: true,
+        cellDataType: false,
         editable: (params) => {
           const rr = gridRowIndex(params.node);
           if (rr == null) return false;
@@ -6773,6 +7046,25 @@ export default function App() {
           if (isMergeCovered(activeSheet.merges || [], rr, idx)) return false;
           if (activeSheet.spillSources?.[`${rr}_${idx}`]) return false;
           return true;
+        },
+        cellEditor: SheetCellEditor,
+        cellEditorParams: (params: any) => {
+          const rr = gridRowIndex(params.node);
+          const key = rr != null ? `${rr}_${idx}` : "";
+          const formula = rr != null ? (activeSheet.formulas || {})[key] : undefined;
+          const initialText = formula ?? (params.value === null || params.value === undefined ? "" : String(params.value));
+          return {
+            editorInitialText: initialText,
+            onEditorDraft: (value: string) => {
+              if (rr == null) return;
+              inlineDraftRef.current = { row: rr, col: idx, value };
+              setCellInput(value);
+              const sheetNow = sheetsRef.current[activeSheetIdxRef.current];
+              const meta = sheetNow?.styles?.[key];
+              setActiveCellPreview(value.trim().startsWith("=") ? value : formatCellValue(value, meta));
+              setFormulaResult(null);
+            },
+          };
         },
         colSpan: (params) => {
           const rr = gridRowIndex(params.node);
@@ -6797,14 +7089,30 @@ export default function App() {
           const formula = showFormulas && rr != null ? (activeSheet.formulas || {})[`${rr}_${idx}`] : undefined;
           if (formula) return String(formula);
           const meta = rr != null ? activeSheet.styles[`${rr}_${idx}`] : undefined;
-          const base = formatCellValue(params.value, meta);
-          const note = rr != null ? (activeSheet.notes || {})[`${rr}_${idx}`] : undefined;
-          return note ? `${base} \u25C6` : base;
+          return formatCellValue(params.value, meta);
         },
         tooltipValueGetter: (params) => {
           const rr = gridRowIndex(params.node);
           const note = rr != null ? (activeSheet.notes || {})[`${rr}_${idx}`] : undefined;
           return note || undefined;
+        },
+        cellClass: (params) => {
+          const rr = gridRowIndex(params.node);
+          if (rr == null) return "";
+          const key = `${rr}_${idx}`;
+          const meta = activeSheet.styles[key];
+          const classes: string[] = [];
+          if (meta?.wrap) classes.push("sheet-wrap-text");
+          if (meta?.valign) classes.push(`sheet-valign-${meta.valign}`);
+          if (meta?.indent) classes.push("sheet-indented");
+          if (meta?.shrink) classes.push("sheet-shrink-to-fit");
+          if (meta?.rotation != null && meta.rotation !== 0) {
+            classes.push(meta.rotation === 270 ? "sheet-vertical-text" : "sheet-rotated-text");
+          }
+          if ((activeSheet.notes || {})[key]) classes.push("sheet-cell-has-note");
+          const merge = findMergeAt(activeSheet.merges || [], rr, idx);
+          if (merge) classes.push(isMergeTopLeft(merge, rr, idx) ? "sheet-merge-anchor" : "sheet-merge-covered");
+          return classes.join(" ");
         },
         cellStyle: (params) => {
           const rr = gridRowIndex(params.node) ?? null;
@@ -6827,19 +7135,26 @@ export default function App() {
           if (meta?.bg) style.backgroundColor = meta.bg;
           else if (anchorMerge) style.backgroundColor = "#ffffff";
           else if (bandedRows && rr != null && rr % 2 === 1) style.backgroundColor = "#f7f9fb";
-          if (meta?.wrap) { style.whiteSpace = "normal"; style.lineHeight = "1.3"; }
           if (meta?.border) { style.border = "1px solid #666"; }
           if (meta?.borderTop !== undefined) style.borderTop = meta.borderTop ? "1px solid #333" : "none";
           if (meta?.borderRight !== undefined) style.borderRight = meta.borderRight ? "1px solid #333" : "none";
           if (meta?.borderBottom !== undefined) style.borderBottom = meta.borderBottom ? "1px solid #333" : "none";
           if (meta?.borderLeft !== undefined) style.borderLeft = meta.borderLeft ? "1px solid #333" : "none";
-          if (meta?.valign) {
-            style.display = "flex";
-            style.alignItems = meta.valign === "top" ? "flex-start" : meta.valign === "bottom" ? "flex-end" : "center";
-            style.justifyContent = meta.align === "center" ? "center" : meta.align === "right" ? "flex-end" : "flex-start";
-          }
           if (meta?.indent) {
-            style.paddingLeft = `${Math.max(4, meta.indent * 10)}px`;
+            style["--sheet-indent"] = `${Math.max(4, meta.indent * 10)}px`;
+          }
+          if (meta?.rotation) {
+            style["--sheet-rotation"] = `${-meta.rotation}deg`;
+          }
+          if (anchorMerge && merge) {
+            const hiddenRows = new Set(activeSheet.hiddenRows || []);
+            let mergeHeight = 0;
+            for (let row = merge.r1; row <= merge.r2; row++) {
+              if (hiddenRows.has(row)) continue;
+              const h = activeSheet.rowHeights?.[row];
+              mergeHeight += typeof h === "number" && h > 0 ? h : 24;
+            }
+            if (mergeHeight > 0) style["--sheet-merge-height"] = `${mergeHeight}px`;
           }
           if (meta?.align) {
             style.textAlign = meta.align;
@@ -6892,7 +7207,7 @@ export default function App() {
     });
 
     return [rowIndexCol, ...dataCols];
-  }, [columns, activeSheet.offset, activeSheet.styles, activeSheet.formulas, activeSheet.spillSources, activeSheet.colWidths, activeSheet.hiddenCols, activeSheet.notes, activeSheet.cfRules, activeSheet.merges, activeSheet.protected, appMode, showLetters, showFormulas, freezeCols, cfEnabled, cfThreshold, bandedRows, selectionRange, showGridlines]);
+  }, [columns, activeSheet.offset, activeSheet.styles, activeSheet.formulas, activeSheet.spillSources, activeSheet.colWidths, activeSheet.hiddenCols, activeSheet.hiddenRows, activeSheet.rowHeights, activeSheet.notes, activeSheet.cfRules, activeSheet.merges, activeSheet.protected, appMode, showLetters, showFormulas, freezeCols, cfEnabled, cfThreshold, bandedRows, selectionRange, showGridlines]);
 
   const rowData = useMemo(() => {
     const editEntries: Array<[number, number, unknown]> = [];
@@ -6987,6 +7302,16 @@ export default function App() {
     return idx != null && idx < freezeRows ? "top" : undefined;
   }, [freezeRows, activeSheetIdx, rowData]);
 
+  const getRowStyle = useCallback((params: any) => {
+    const r = gridRowIndex(params.node);
+    if (params.node?.rowPinned === "top" && r != null) {
+      // Later pinned-top rows otherwise paint over multi-row merged cells that start in an earlier row.
+      return { zIndex: String(10000 - r) } as any;
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSheetIdx]);
+
   const getRowHeight = useCallback((params: any) => {
     const meta = freezeRowMetaRef.current;
     const node = params.node as any;
@@ -6994,8 +7319,44 @@ export default function App() {
     if (meta.hiddenRows.includes(r)) return 0;
     // Frozen rows are shown as pinned copies; collapse their source rows in the body.
     if (node && !node.rowPinned && r >= 0 && r < meta.freezeRows) return 0;
-    const h = meta.rowHeights[r];
-    return typeof h === "number" && h > 0 ? h : undefined;
+    const explicit = meta.rowHeights[r];
+    const baseHeight = typeof explicit === "number" && explicit > 0 ? explicit : 24;
+    if (r >= 0) {
+      const ctx = rowAutoHeightCtxRef.current;
+      const cache = rowAutoHeightCacheRef.current.map;
+      let required = cache.get(r);
+      if (required === undefined) {
+        required = 0;
+        if (ctx) {
+          const rowValues = ctx.rows[r] as unknown[] | undefined;
+          const maxCols = ctx.columns.length;
+          for (let c = 0; c < maxCols; c++) {
+            const metaStyle = ctx.styles[`${r}_${c}`];
+            if (!metaStyle?.wrap) continue;
+            if (findMergeAt(ctx.merges, r, c)) continue;
+            const key = `${r}_${c}`;
+            const raw = key in ctx.edits ? ctx.edits[key] : rowValues?.[c];
+            if (raw === null || raw === undefined) continue;
+            const formula = ctx.showFormulas ? ctx.formulas[key] : undefined;
+            const text = formula ? String(formula) : formatCellValue(raw, metaStyle);
+            if (!text) continue;
+            const colKey = ctx.columns[c]?.name || `c_${c}`;
+            const parsedWidth = Number(ctx.colWidths[colKey]);
+            const colWidth = Number.isFinite(parsedWidth) && parsedWidth > 0 ? parsedWidth : 80;
+            const indent = metaStyle.indent ? Math.max(4, metaStyle.indent * 10) : 0;
+            const innerWidth = Math.max(8, colWidth - SHEET_CELL_HORIZONTAL_PADDING * 2 - indent - 2);
+            const fontSize = metaStyle.fontSize && metaStyle.fontSize > 0 ? metaStyle.fontSize : 12;
+            const font = `${metaStyle.italic ? "italic " : ""}${metaStyle.bold ? 700 : 400} ${fontSize}px ${metaStyle.fontFamily ? `"${metaStyle.fontFamily}", ${SHEET_FONT_FAMILY}` : SHEET_FONT_FAMILY}`;
+            const lines = wrappedTextLineCount(text, innerWidth, font);
+            const needed = Math.ceil(lines * fontSize * 1.2 + 2);
+            if (needed > required) required = needed;
+          }
+        }
+        cache.set(r, required);
+      }
+      if (required > baseHeight) return required;
+    }
+    return typeof explicit === "number" && explicit > 0 ? explicit : undefined;
   }, []);
 
   useEffect(() => {
@@ -7009,9 +7370,11 @@ export default function App() {
     });
     return () => window.cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [freezeRows, freezeCols, activeSheetIdx, activeSheet.hiddenRows, activeSheet.rowHeights, rows.length]);
+  }, [freezeRows, freezeCols, activeSheetIdx, activeSheet.styles, activeSheet.edits, activeSheet.formulas, activeSheet.colWidths, activeSheet.hiddenRows, activeSheet.rowHeights, activeSheet.merges, rows.length, showFormulas]);
 
-  const defaultColDef = useMemo<ColDef>(() => ({ flex: 1, minWidth: 110, resizable: true, sortable: true, filter: true }), []);
+  // Sheet cells hold mixed spreadsheet values (numbers, text, formulas), so let this app's
+  // own coercion handle edits instead of AG Grid's inferred per-column data type validation.
+  const defaultColDef = useMemo<ColDef>(() => ({ flex: 1, minWidth: 110, resizable: true, sortable: true, filter: true, cellDataType: false }), []);
 
   const chartBars = useMemo(() => {
     if (!showChart || rows.length === 0) return [];
@@ -9723,6 +10086,24 @@ export default function App() {
             onClick={(e) => updateFunctionSuggestions(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
             onFocus={(e) => {
               setFormulaFocused(true);
+              const draft = inlineDraftRef.current;
+              if (isGridEditing()) {
+                // Take over the in-progress inline draft in the formula bar. The draft
+                // was mirrored into cellInput while typing; cancel the grid editor so
+                // there is only one active editor and keep the draft text intact.
+                const nextValue = draft?.value ?? e.currentTarget.value;
+                gridApiRef.current.stopEditing(true);
+                setCellInput(nextValue);
+                updateFunctionSuggestions(nextValue, nextValue.length);
+                if (e.currentTarget.value !== nextValue) {
+                  window.setTimeout(() => {
+                    const el = formulaInputRef.current;
+                    if (!el || document.activeElement !== el) return;
+                    try { el.setSelectionRange(nextValue.length, nextValue.length); } catch { /* ignore */ }
+                  }, 0);
+                }
+                return;
+              }
               updateFunctionSuggestions(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length);
             }}
             onBlur={() => {
@@ -9759,7 +10140,46 @@ export default function App() {
             </div>
           )}
         </div>
-        <button className="formula-apply-btn" type="button" style={{ ...ribbonBtnStyle, background: t.accent, color: "#fff", borderColor: t.accent, minWidth: 64, justifyContent: "center" }} onClick={() => { if (appMode === "workbook") commitCellInput(); else void runPage(0, limit, activeSheet.sql, activeSheet.sort); }} disabled={busy}>{appMode === "workbook" ? "Apply" : "Run"}</button>
+        {formulaResult && (
+          <div
+            className="formula-result-chip"
+            title={formulaResult}
+            style={{
+              background: t.accentSoft,
+              color: t.accentText,
+              border: `1px solid ${t.accent}33`,
+              borderRadius: 3,
+              padding: "2px 5px 2px 7px",
+              fontSize: 11,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              minWidth: 0,
+              maxWidth: "26vw",
+              flexShrink: 1,
+              whiteSpace: "nowrap",
+            }}
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}><strong>Formula Result:</strong> {formulaResult}</span>
+            <button
+              type="button"
+              aria-label="Dismiss formula result"
+              title="Dismiss formula result"
+              onClick={() => setFormulaResult(null)}
+              style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", flexShrink: 0, padding: "0 2px", fontSize: 13, lineHeight: 1 }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+        <button className="formula-apply-btn" type="button" style={{ ...ribbonBtnStyle, background: t.accent, color: "#fff", borderColor: t.accent, minWidth: 64, justifyContent: "center" }} onClick={() => {
+          if (appMode === "workbook") {
+            if (isGridEditing()) gridApiRef.current?.stopEditing(true);
+            commitCellInput();
+          } else {
+            void runPage(0, limit, activeSheet.sql, activeSheet.sort);
+          }
+        }} disabled={busy}>{appMode === "workbook" ? "Apply" : "Run"}</button>
       </div>
 
       {showFindReplace && (
@@ -9795,13 +10215,6 @@ export default function App() {
           }}>Find Next</button>
           <button type="button" style={ribbonBtnStyle} onClick={handleReplaceAll}>Replace All</button>
           <button type="button" style={ribbonBtnStyle} onClick={() => setShowFindReplace(false)}>Close</button>
-        </div>
-      )}
-
-      {formulaResult && (
-        <div style={{ background: t.accentSoft, color: t.accentText, borderBottom: `1px solid ${BORDER}`, padding: "4px 12px", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center", flexShrink: 0 }}>
-          <span><strong>Formula Result:</strong> {formulaResult}</span>
-          <button type="button" style={ribbonBtnStyle} onClick={() => setFormulaResult(null)}>Dismiss</button>
         </div>
       )}
 
@@ -9874,6 +10287,7 @@ export default function App() {
               defaultColDef={defaultColDef}
               enableCellTextSelection={true}
               enableCellSpan={true}
+              enterNavigatesVerticallyAfterEdit={true}
               loading={gridLoading}
               overlayLoadingTemplate={'<div style="display:flex;align-items:center;justify-content:center;height:100%;width:100%;font-size:13px;color:#605e5c;"><span style="padding:10px 16px;background:#fff;border:1px solid #e1dfdd;border-radius:4px;box-shadow:0 2px 8px rgba(0,0,0,0.08);">Loading…</span></div>'}
               onGridReady={(e) => { gridApiRef.current = e.api; }}
@@ -9898,8 +10312,12 @@ export default function App() {
               }}
               enableRowPinning={true}
               isRowPinned={isRowPinned}
+              getRowStyle={getRowStyle}
               getRowHeight={getRowHeight}
               onCellClicked={handleCellClicked}
+              onCellFocused={handleGridCellFocused}
+              onCellEditingStarted={handleCellEditingStarted}
+              onCellEditingStopped={handleCellEditingStopped}
               onCellContextMenu={(e) => {
                 const colId = e.column?.getColId?.() || "";
                 const ev = e.event as MouseEvent | undefined;

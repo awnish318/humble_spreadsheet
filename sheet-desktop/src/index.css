@@ -2498,52 +2498,102 @@ button:disabled {
 }
 
 /* ===== Extended grid cell styles ===== */
+.grid-wrap .ag-cell {
+  overflow: hidden;
+  min-width: 0;
+  padding-left: 4px;
+  padding-right: 4px;
+  font-weight: 400;
+}
+.grid-wrap .ag-cell-wrapper {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.grid-wrap .ag-cell-value {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sheet-valign-top .ag-cell-wrapper {
   align-items: flex-start;
-  height: 100%;
 }
 .sheet-valign-middle .ag-cell-wrapper {
   align-items: center;
-  height: 100%;
 }
 .sheet-valign-bottom .ag-cell-wrapper {
   align-items: flex-end;
-  height: 100%;
 }
-.sheet-wrap-text .ag-cell-wrapper {
+.grid-wrap .sheet-wrap-text .ag-cell-wrapper {
   white-space: normal;
-  overflow: visible;
+  overflow: hidden;
 }
-.sheet-wrap-text .ag-cell-value {
-  white-space: normal;
-  overflow: visible;
-  line-height: 1.3;
+.grid-wrap .sheet-wrap-text .ag-cell-value {
+  white-space: pre-wrap;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-overflow: clip;
+  line-height: 1.2;
 }
-.sheet-rotated-text .ag-cell-value {
+.grid-wrap .sheet-rotated-text .ag-cell-wrapper {
+  overflow: hidden;
+}
+.grid-wrap .sheet-rotated-text .ag-cell-value {
   display: inline-block;
+  flex: 0 0 auto;
+  margin: auto;
+  max-width: none;
   transform: rotate(var(--sheet-rotation, 0deg));
   transform-origin: center;
   white-space: nowrap;
-}
-.sheet-rotated-text .ag-cell-wrapper {
   overflow: visible;
+  text-overflow: clip;
 }
-.sheet-vertical-text .ag-cell-value {
+.grid-wrap .sheet-vertical-text .ag-cell-wrapper {
+  overflow: hidden;
+}
+.grid-wrap .sheet-vertical-text .ag-cell-value {
   display: inline-block;
+  flex: 0 0 auto;
+  margin: auto;
+  max-width: none;
   writing-mode: vertical-rl;
   transform: rotate(180deg);
   white-space: nowrap;
-}
-.sheet-vertical-text .ag-cell-wrapper {
   overflow: visible;
+  text-overflow: clip;
 }
-.sheet-indented .ag-cell-value {
+.grid-wrap .sheet-indented .ag-cell-value {
   padding-left: var(--sheet-indent, 8px);
 }
-.sheet-shrink-to-fit .ag-cell-value {
+.grid-wrap .sheet-shrink-to-fit .ag-cell-value {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.grid-wrap .sheet-merge-anchor {
+  height: var(--sheet-merge-height, 100%) !important;
+}
+.grid-wrap .sheet-cell-has-note::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 0;
+  height: 0;
+  border-top: 6px solid #c00000;
+  border-left: 6px solid transparent;
+  pointer-events: none;
+  z-index: 3;
 }
 
 /* ===== Responsive additions ===== */
@@ -2618,6 +2668,25 @@ button:disabled {
   }
 }
 
+
+/* Custom inline cell editor (double-click / F2) */
+.sheet-cell-editor-input {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 9px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: normal;
+  text-align: inherit;
+}
+.sheet-cell-editor-input:focus {
+  outline: none;
+}
 
 /* Live in-cell edit overlay */
 .sheet-live-edit-text {

@@ -2,10 +2,11 @@ use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use sheet_engine_cli::{
     export_query, query_page, read_workbook_data,
+    read_workbook_open as read_workbook_open_impl,
     read_workbook_sheet as read_workbook_sheet_impl,
     read_workbook_summary as read_workbook_summary_impl,
     register_dataset, save_grid, save_workbook_data, DatasetInfo, NamedRange, QueryPageResult,
-    SheetData, WorkbookData, WorkbookSummary,
+    SheetData, WorkbookData, WorkbookOpenData, WorkbookSummary,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,6 +111,15 @@ async fn read_workbook_summary(path: String) -> Result<WorkbookSummary, String> 
 async fn read_workbook_sheet(path: String, index: usize) -> Result<SheetData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         read_workbook_sheet_impl(&path, index).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_workbook_open(path: String, sheet_index: Option<usize>) -> Result<WorkbookOpenData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_workbook_open_impl(&path, sheet_index).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -521,6 +531,7 @@ pub fn run() {
             read_workbook,
             read_workbook_summary,
             read_workbook_sheet,
+            read_workbook_open,
             save_workbook,
             generate_sql_from_prompt,
             ask_ai_assistant,
